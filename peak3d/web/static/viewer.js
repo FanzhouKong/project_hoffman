@@ -492,7 +492,7 @@
     const R = new Results(bundle);
     const charts = [];
     const state = { tab: "overview", sel: null, sortKey: "max", sortDir: -1, query: "", mono: false, all: false, withEic: false, ppm: 10,
-      mzLo: "", mzHi: "", rtLo: "", rtHi: "", withMs2: false, identified: false, halogen: false, hit: null, autoSearched: false, copy: null,
+      mzLo: "", mzHi: "", rtLo: "", rtHi: "", withMs2: false, identified: false, gcAnnotated: false, halogen: false, hit: null, autoSearched: false, copy: null,
       starF: { red: false, blue: false, yellow: false }, cidF: null, skip: new Set(opts.skip || []) };
     let detailRefs = null, repaintRows = null;    // the Features page's detail parts and table, while it is shown
     let showSiblingsOf = null, clearCidF = null;  // the Features page's compound filter (list one compound's features)
@@ -508,8 +508,23 @@
     root.classList.add("viewer");
     // a GC-MS output: its deconvolved compounds (each a quantifier m/z, a retention time and a spectrum) come first;
     // the features of the table are then the single ions those compounds are made of
-    const G = opts.gc && P3.gc ? new P3.gc.Compounds(opts.gc) : null;
+    let G = opts.gc && P3.gc ? new P3.gc.Compounds(opts.gc) : null;
     const gcState = {};
+    // the EI library search of the deconvolved spectra (the app only), on the Compounds and Ions tabs alike; a search
+    // brings a new compounds block, and the open tab is drawn again with it
+    const gcSearchSt = {}, gcIonSt = {}, gcIonCache = new Map();
+    const gcSearch = () => (G && opts.gcIdentify ? P3.gc.searchCard(G, { st: gcSearchSt, identify: opts.gcIdentify, browse: opts.browseLibrary || null, alive: () => alive,
+      onDone: (block) => {
+        G = new P3.gc.Compounds(block);
+        gcIonCache.clear();
+        gcState.hit = null;
+        gcIonSt.gid = null;
+        P3.snack(`${int(G.nAnnotated)} of ${int(G.n)} compounds annotated`);
+        show(state.tab);
+      } }) : null);
+    // an ion's compound, and that compound's annotation when it has one
+    const gcLink = (g) => (G ? G.link(R.a.g_id[g]) : null);
+    const gcName = (g) => { const l = gcLink(g); return l && G.name[l.row] ? G.name[l.row] : ""; };
     const tabsDef = [["overview", "insights", "Overview"], ...(G ? [["compounds", "science", "Compounds"]] : []),
       ["features", "table_rows", G ? "Ions" : "Features"], ["alignment", "timeline", "Alignment"], ["details", "info", "Run details"]];
     const tabs = h("div.tabs", { role: "tablist" }, tabsDef.map(([id, ic, label]) =>
@@ -538,7 +553,7 @@
     // ---------------------------------------------------------------- compounds (GC-MS; gc.js)
     function compounds() {
       P3.gc.render(body, G, { state: gcState, track, drop, alive: () => alive, title: R.h.title, trace: opts.gcTrace || null,
-        redraw: () => show("compounds") });
+        redraw: () => show("compounds"), searchCard: opts.gcIdentify ? gcSearch : null });
     }
 
     // ---------------------------------------------------------------- overview
@@ -618,6 +633,7 @@
         if (state.withEic && !R.eicAt.has(g)) continue;
         if (state.withMs2 && !R.nms2[g]) continue;
         if (state.identified && !R.annotated[g]) continue;
+        if (state.gcAnnotated && !gcName(g)) continue;
         if (state.halogen && R.hal(g) < 2) continue;
         if (starOn && !R.stars(g).some((c) => state.starF[c])) continue;
         if (idq != null && a.g_id[g] !== idq) continue;
@@ -629,7 +645,12 @@
         ms2: R.nms2, score: R.annScore, cmp: R.cid ? a.g_nmem : null, hal: a.g_hal,
       }[state.sortKey];
       if (mzq != null) out.sort((p, r) => Math.abs(R.mzd[p] - mzq) - Math.abs(R.mzd[r] - mzq));
-      else if (state.sortKey === "ident") {         // annotated first, by name; then the rest by best score
+      else if (G && (state.sortKey === "gcc" || state.sortKey === "gcmatch")) {    // the ion's compound, or its annotation's match
+        const v = (g) => { const l = gcLink(g); return !l ? NaN : state.sortKey === "gcc" ? G.a.c_id[l.row] : G.a.c_match[l.row]; };
+        out.sort((p, r) => { const x = v(p), y = v(r); return isNaN(x) ? (isNaN(y) ? 0 : 1) : isNaN(y) ? -1 : state.sortDir * (x - y) || a.g_mz[p] - a.g_mz[r]; });
+      } else if (G && state.sortKey === "gcname") {                                // annotated first, by name
+        out.sort((p, r) => { const x = gcName(p).toLowerCase(), y = gcName(r).toLowerCase(); return !x ? (!y ? 0 : 1) : !y ? -1 : state.sortDir * x.localeCompare(y); });
+      } else if (state.sortKey === "ident") {         // annotated first, by name; then the rest by best score
         const name = (g) => (R.annotated[g] ? String(R.annotation(g).name).toLowerCase() : null);
         out.sort((p, r) => { const x = name(p), y = name(r); return x == null ? (y == null ? (R.annScore[r] || 0) - (R.annScore[p] || 0) : 1) : y == null ? -1 : state.sortDir * x.localeCompare(y); });
       } else if (state.sortKey === "ion") {          // by compound, then m/z: a compound's ions stay together
@@ -674,7 +695,7 @@
       };
       // one click back to every feature: the search, the m/z and RT windows, every chip, the stars and the feature-group
       // filter (the m/z search tolerance and the sort stay); greyed out while nothing filters the list
-      const CHIPS = ["mono", "all", "withEic", "withMs2", "identified", "halogen"], WINDOWS = ["mzLo", "mzHi", "rtLo", "rtHi"];
+      const CHIPS = ["mono", "all", "withEic", "withMs2", "identified", "gcAnnotated", "halogen"], WINDOWS = ["mzLo", "mzHi", "rtLo", "rtHi"];
       const filtering = () => state.query.trim() !== "" || WINDOWS.some((k) => state[k] !== "") || CHIPS.some((k) => state[k]) ||
         STARS.some((c) => state.starF[c]) || state.cidF != null;
       const clearBtn = h("button.btn.text.state.clear-filters", { type: "button",
@@ -755,7 +776,8 @@
         return h("div.range", { title: `${label} window${unit ? " (" + unit + ")" : ""}; leave an end empty to keep it open` },
           h("span.range-label", label), box(lo, "from"), h("span.range-sep", "–"), box(hi, "to"), unit ? h("span.range-unit", unit) : null);
       };
-      const idPanel = identityPanel();
+      // a GC-MS output: the search of the deconvolved spectra (and the MS2 one only when the runs had MS2)
+      const idPanel = G ? (opts.gcIdentify || R.m2 ? h("div", gcSearch(), R.m2 ? identityPanel() : null) : null) : identityPanel();
       // mini map: every feature at its RT and m/z, the listed ones in colour; drag a box to set both windows
       const mapEl = h("div.minimap");
       let lo = Infinity, hi = -Infinity;
@@ -773,6 +795,7 @@
       const filters = [scaleNote, idPanel, h("div.toolbar", searchField, ppmField, range("m/z", "mzLo", "mzHi", ""), range("RT", "rtLo", "rtHi", "s")),
         h("div.toolbar", chip("mono", "Monoisotopic"), chip("all", "In every file"), R.h.eic ? chip("withEic", "With chromatograms") : null,
           R.m2 ? chip("withMs2", "With MS2") : null, R.id ? chip("identified", "Annotated") : null,
+          G && G.hasHits ? chip("gcAnnotated", R.id ? "Compound annotated" : "Annotated") : null,
           a.g_hal ? chip("halogen", "Possible halogen") : null, ...STARS.map(starChip), cidBox, clearBtn, h("span.spacer"), count, eicBtn, dl, dlc), skipRow];
       const mini = track(P3.plot.scatter(mapEl, {
         height: 210, x: R.rtS, y: R.mzd, v: R.logMax, vDomain: [lo, hi], r: R.G > 20000 ? 1 : R.G > 3000 ? 1.5 : 2.2,
@@ -783,15 +806,18 @@
       }));
 
       const COLS = [["id", "ID", true], ...(R.m2 ? [["score", "Score", true], ["ident", "Annotation", true]] : []),
+        ...(G ? [["gcc", "Compound", true], ...(G.hasHits ? [["gcname", R.m2 ? "Compound annotation" : "Annotation", true], ["gcmatch", "Match", true]] : [])] : []),
         ["mz", "m/z", true], ["rt", "RT (s)", true], ["width", "Width (s)", true], ["ndet", "Detected", true],
         ["nfill", "Gap-filled", true], ["max", "Max " + R.quant.toLowerCase(), true], ["cv", "CV", true], ["ion", "Ion", false],
         ...(a.g_hal ? [["hal", "Halogen", false]] : []),
         ...(R.cid ? [["cmp", "Feature group", true]] : []),
         ...(R.m2 ? [["ms2", "MS2", true]] : [])];
-      const DESC = new Set(["max", "ndet", "ms2", "score", "cmp", "hal"]);
+      const DESC = new Set(["max", "ndet", "ms2", "score", "cmp", "hal", "gcmatch"]);
       const thead = h("thead", h("tr", COLS.map(([k, label]) => {
         const th = h("th.sortable.r", { "data-k": k }, label);
-        if (k === "ion" || k === "ident" || k === "hal") th.classList.remove("r");
+        if (k === "ion" || k === "ident" || k === "hal" || k === "gcname") th.classList.remove("r");
+        if (k === "gcc") th.title = "The deconvolved compound this ion belongs to (in most of the files that hold it); its spectrum, hits and annotation are in the Compounds tab";
+        if (k === "gcname" || k === "gcmatch") th.title = "The compound's annotation: the best library hit of its deconvolved spectrum at the threshold, and that hit's match";
         if (k === "ion") th.title = "What the feature is within its feature group (the ions of one compound): M+n an isotope (peak shape confirmed), M+n? a possible isotope (mass arithmetic only), a named ion, or Δ the m/z difference to the compound's base ion";
         if (k === "cmp") th.title = "Feature group (the ions of one compound) and its size; the button lists only that group's features";
         if (k === "hal") th.title = "The run's MS1 isotope check of each monoisotopic feature in its strongest file: the best hypothesis, with ? when only possible";
@@ -840,12 +866,22 @@
       function rowEl(g) {
         const tr = h("tr", { "aria-selected": String(g === state.sel), "data-g": g },
           h("td.r.id-cell", R.stars(g).map((c) => h("span.star-ic.mini." + c, markIcon(c, true))), int(a.g_id[g])), ...(R.m2 ? [scoreCell(g), identCell(g)] : []),
+          ...(G ? gcCells(g) : []),
           h("td.r", fixed(R.mzd[g], R.mzDig)), h("td.r", fixed(R.rtS[g], 1)),
           h("td.r", fixed((a.g_rt_max[g] - a.g_rt_min[g]) * 60, 1)), h("td.r", `${a.g_ndet[g]}/${R.N}`),
           h("td.r", int(a.g_nfill[g])), h("td.r", sci(a.g_max[g])), h("td.r", isFinite(a.g_cv[g]) ? fixed(a.g_cv[g], 0) + "%" : "–"),
           ionCell(g), ...(a.g_hal ? [halCell(g)] : []), ...(R.cid ? [cmpCell(g)] : []), ...(R.m2 ? [h("td.r", R.nms2[g] ? int(R.nms2[g]) : "–")] : []));
         tr.addEventListener("click", () => select(g));
         return tr;
+      }
+      // a GC-MS output: the ion's compound, and that compound's annotation and match
+      function gcCells(g) {
+        const l = gcLink(g);
+        const c = l ? h("td.r", { title: `in ${l.nf} of the files that hold this ion` }, `#${int(G.a.c_id[l.row])}`) : h("td.r.muted", "–");
+        if (!G.hasHits) return [c];
+        const name = l ? G.name[l.row] : "";
+        return [c, name ? h("td.ident", { title: `${name} · match ${fixed(G.a.c_match[l.row], 3)}` }, h("span.id-name", name)) : h("td.ident.muted", l ? "no match" : "–"),
+          h("td.r.score.num", name ? fixed(G.a.c_match[l.row], 2) : "–")];
       }
       function halCell(g) {
         const v = R.hal(g);
@@ -1114,10 +1150,12 @@
           h("div.head-line", h("span.label-medium.muted", `Feature #${a.g_id[g]}`), h("span.title-large.num", `m/z ${fixed(R.mzd[g], R.mzDig)}`),
             h("span.body-medium.muted", `RT ${fixed(R.rtS[g], 1)} s (${fixed(t0, 1)}–${fixed(t1, 1)} s)`),
             x && !x.unknown ? h("span.body-medium.id-best", h("b", x.name), `${x.adduct ? " · " + x.adduct : ""} · ${fixed(x.score, 2)}${x.source === "user" ? (x.confirmed ? " · confirmed" : " · your choice") : ""}`) :
-              x && x.unknown ? h("span.body-medium.id-best", h("i", "unknown"), " · set by you") : null),
+              x && x.unknown ? h("span.body-medium.id-best", h("i", "unknown"), " · set by you") :
+              gcName(g) ? h("span.body-medium.id-best", { title: "the annotation of the compound this ion belongs to" }, h("b", gcName(g)), ` · ${fixed(G.a.c_match[gcLink(g).row], 2)}`) : null),
           h("div.head-line",
             h("span.chip.static" + (all ? ".ok" : ".info"), icon(all ? "check_circle" : "info"), `Detected in ${a.g_ndet[g]} of ${R.N} files`),
             ionChip, baseChip, cmpBtn, nmChip, a.g_z[g] > 0 ? h("span.chip.static", `z = ${a.g_z[g]}`) : null,
+            gcLink(g) ? h("span.chip.static", { title: "the deconvolved compound this ion belongs to" }, icon("science"), `Compound #${int(G.a.c_id[gcLink(g).row])}`) : null,
             a.g_nfill[g] ? h("span.chip.static", `${a.g_nfill[g]} gap-filled`) : null,
             R.hal(g) === 3 ? h("span.chip.static.halogen", { title: "the run's MS1 isotope check; Show MS1 shows the pattern" }, icon("science"), `${hypName(R.halHint(g))} isotope pattern`) :
               R.hal(g) === 2 ? h("span.chip.static.info.maybe-halogen", { title: "the run's MS1 isotope check; Show MS1 shows the pattern" }, icon("info"), `${hypName(R.halHint(g))} pattern?`) : null,
@@ -1127,7 +1165,14 @@
 
     function renderAnno(g) {
       drop(annoCharts);
-      annoEl.replaceChildren(...annoColumn(g));
+      annoEl.replaceChildren(...(G && !R.m2 ? gcIonColumn(g) : annoColumn(g)));
+    }
+
+    // a GC-MS output (no MS2): the deconvolved spectra that hold the ion (gc.js ionColumn), then the user's comment
+    function gcIonColumn(g) {
+      return [...P3.gc.ionColumn(G, R.a.g_id[g], { st: gcIonSt, alive: () => alive, cache: gcIonCache, mz: R.mzd[g],
+        track: (c) => { annoCharts.push(track(c)); return c; }, ion: opts.gcIon || null,
+        openCompound: (row) => { gcState.sel = row; gcState.hit = null; gcState.file = null; show("compounds"); } }), commentBlock(g)];
     }
 
     // a structure drawing of the candidate (smiles-drawer, offline), or why there is none

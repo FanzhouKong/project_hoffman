@@ -28,7 +28,12 @@ peak3d expects accurate masses, so each scan is reduced to nominal masses first:
   This is the mzML to give peak3d since 1.4.0b3: in GC-MS mode it tests the masses of every mzML file itself and
   reduces a unit-resolution run to nominal masses, with one scan skew for the whole run (peak3d/cdf.py).
 
-    python -I bench/gc/cdf_to_mzml.py IN.CDF OUT.mzML [--as-is] [--mass-scale S] [--deskew K|auto] [--name STEM]
+  --as-is --floor: the same, with the points below --noise-floor (auto: 3 x rms of the negative ones) left out too,
+  as peak3d's own .cdf reader does.
+- --min-mz M: centroids below m/z M left out (a run acquired from M on; the FAME ladder check of 2026-11-30 uses
+  85, the start of the FiehnLib GC-TOF method's range).
+
+    python -I bench/gc/cdf_to_mzml.py IN.CDF OUT.mzML [--as-is [--floor]] [--min-mz M] [--mass-scale S] [--deskew K|auto] [--name STEM]
 
 Prints one tab-separated summary line: file, scans, input points, output centroids, m/z range, skew, seconds."""
 import argparse
@@ -46,7 +51,7 @@ from peak3d.cdf import (BIN_SHIFT, C13, _apex, deskew, estimate_skew, measure_sk
                         unit_mass, unit_matrix)
 
 
-def convert(src, scale=C13, skew=0.0, name=None, floor="auto"):
+def convert(src, scale=C13, skew=0.0, name=None, floor="auto", min_mz=0.0):
     """(Cloud, input points, K used, peaks K rests on, noise floor); skew: K, or "auto" to measure it in the file"""
     from peak3d.io import from_scans
     rt, off, mz, it = read_cdf(src)
@@ -66,21 +71,26 @@ def convert(src, scale=C13, skew=0.0, name=None, floor="auto"):
     mzs, its = [], []
     m_out = masses * scale
     for s in range(len(rt)):
-        k = np.flatnonzero(X[s] > 0)
+        k = np.flatnonzero((X[s] > 0) & (masses >= min_mz))
         mzs.append(m_out[k])
         its.append(X[s, k])
     cloud = from_scans(name or Path(src).stem, rt / 60.0, mzs, its, "pos")
     return cloud, len(mz), skew, n_skew, floor
 
 
-def convert_as_is(src, name=None):
-    """(Cloud, input points): the file's centroids as they are"""
+def convert_as_is(src, name=None, min_mz=0.0, floor=None):
+    """(Cloud, input points): the file's centroids as they are (floor: "auto" or counts, points below it dropped;
+    min_mz: centroids below it dropped)"""
     from peak3d.cdf import polarity
     from peak3d.io import from_scans
     rt, off, mz, it = read_cdf(src)
     n = len(rt)
-    cloud = from_scans(name or Path(src).stem, rt / 60.0, [mz[off[s]:off[s + 1]] for s in range(n)],
-                       [it[off[s]:off[s + 1]] for s in range(n)], polarity(src))
+    keep = mz >= min_mz
+    if floor is not None:
+        keep &= it >= (noise_floor(it) if floor == "auto" else float(floor))
+    mzs = [mz[off[s]:off[s + 1]][keep[off[s]:off[s + 1]]] for s in range(n)]
+    its = [it[off[s]:off[s + 1]][keep[off[s]:off[s + 1]]] for s in range(n)]
+    cloud = from_scans(name or Path(src).stem, rt / 60.0, mzs, its, polarity(src))
     return cloud, len(mz)
 
 
@@ -94,6 +104,8 @@ def main():
     ap.add_argument("--deskew", default="0", help="scans per 1000 Da, or auto")
     ap.add_argument("--name", default=None)
     ap.add_argument("--as-is", action="store_true", help="write the file's centroids as they are (see above)")
+    ap.add_argument("--floor", action="store_true", help="with --as-is: drop the points below --noise-floor too")
+    ap.add_argument("--min-mz", type=float, default=0.0, help="drop centroids below this m/z")
     a = ap.parse_args()
     if a.measure_skew:
         rt, off, mz, it = read_cdf(a.src)
@@ -105,7 +117,7 @@ def main():
     from peak3d.synth import write_mzml
     tic = time.perf_counter()
     if a.as_is:
-        cloud, n_in = convert_as_is(a.src, a.name or a.dst.stem)
+        cloud, n_in = convert_as_is(a.src, a.name or a.dst.stem, a.min_mz, a.noise_floor if a.floor else None)
         cloud.validate()
         tmp = a.dst.with_name(a.dst.name + ".part")
         write_mzml(cloud, tmp)
@@ -114,7 +126,7 @@ def main():
               f"as is\t{time.perf_counter() - tic:.1f}", flush=True)
         return
     cloud, n_in, k, n_k, floor = convert(a.src, a.mass_scale, a.deskew if a.deskew == "auto" else float(a.deskew),
-                                         a.name or a.dst.stem, a.noise_floor)
+                                         a.name or a.dst.stem, a.noise_floor, a.min_mz)
     cloud.validate()
     tmp = a.dst.with_name(a.dst.name + ".part")
     write_mzml(cloud, tmp)

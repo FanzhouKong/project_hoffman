@@ -95,8 +95,9 @@ are found in each of the five fatty-acid runs.
 
 ## In the app
 
-On the run form, **Acquisition: GC-MS (EI)** is `--mode gc`; a GC-MS card then takes the ladder and the EI
-libraries. The results (and `report.html`) open on a **Compounds** tab:
+On the run form, **Acquisition: GC-MS (EI)** is `--mode gc`; the Settings card's library field then takes the EI
+libraries (`--ei-library`; the MS2 library field is not shown, EI runs having no MS2) and a GC-MS card the ladder.
+The results (and `report.html`) open on a **Compounds** tab:
 
 - the list: one row per compound, at its **quantifier m/z** and **retention time** (s), with the retention index,
   base peak, number of ions, files it was found in, quantifier height, and the annotation with its match. Search by
@@ -109,10 +110,18 @@ libraries. The results (and `report.html`) open on a **Compounds** tab:
   holds it, with the elution profile they were fitted with (read from the point-cloud cache, so a report file has
   no such plot).
 
-The table of single ions aligned across files, the LC view, is the **Ions** tab of a GC-MS output. A search in a
-library from the results page, and the user's own annotations and marks, exist for LC-MS features only so far:
-to search another EI library, run `peak3d gc OUT --library ...` again (it rewrites `OUT/gc/` and the report's
-compounds).
+The table of single ions aligned across files, the LC view, is the **Ions** tab of a GC-MS output. Each ion
+carries the compound it belongs to (in most of the files that hold it) and that compound's annotation; its
+**Deconvolved spectra** column lists the compound's spectrum and, in the app, every file's own deconvolved
+spectrum that holds the ion (its own component first, then co-eluting components the ion was divided with), each
+with its library hits and a head-to-tail plot (`search.ion_spectra`, each spectrum searched on request with the
+last search's libraries and settings).
+
+**Identity search** (the app, on the Compounds and Ions tabs): EI libraries (.msp) searched with every compound's
+deconvolved spectrum, again whenever a library or setting (minimum match, retention-index window) changes; it
+rewrites the annotation part of `OUT/gc/` and the report's compounds, without deconvolving again
+(`search.search_output`; from the command line `peak3d gc OUT --search-only --library LIB.msp`). The user's own
+annotations and marks exist for LC-MS features only so far.
 
 ## Modes: `--mode lc` (default) and `--mode gc`
 
@@ -222,16 +231,26 @@ ion's abundance in its own deconvolved spectrum. No gap filling yet: a file with
 segment extended outside the ladder (flagged). `--ri-ladder alkane` (RI = 100 x carbons) or `fame` (FiehnLib
 values, C8-C30) finds the ladder in the deconvolved runs: components dominated by m/z 57.0699 / 71.0855 / 85.1012
 (alkanes) or 74.0362 / 87.0441 (FAMEs); the accurate-mass molecular ion names the carbon number, and the rest are
-placed in elution order within `--ri-carbons`. `--ri-table` takes a ladder table instead (rt or rt_s, and ri or
-carbon). The study uses one map on the corrected time axis (median time of each ladder compound over the files
-where it was found), so a ladder injected once serves every file.
+placed in elution order within `--ri-carbons`. A run that did not acquire every series ion (the FiehnLib GC-TOF
+method scans from m/z 85: no m/z 74) is searched with the ions it did acquire, the strongest of them the base peak,
+and only candidates named by their molecular ion count (FAMEs: with [M-31]+ beside it). Checked on the DeepCPR
+37-FAME runs, the raw traces as truth: full range 45 of 45 FiehnLib members right before and after; the same runs
+cut to m/z >= 85 0 -> 43 of 45, none wrong, compound indices within a median 14 units of the full runs'
+(`results/gc_fame_ladder/summary.md`). `--ri-table` takes a ladder table instead (rt or rt_s, and ri or carbon).
+The study uses one map on the corrected time axis (median time of each ladder compound over the files where it was
+found), so a ladder injected once serves every file; a file's entry a third of the gap to a neighbouring member or
+more away from the member's median is left out (a long FAME without its molecular ion can be named after a shorter
+one's), `ladder.tsv` column `in_map`.
 
 **Library search (`library.py`).** EI `.msp` libraries, unit-mass (NIST, Fiehn) or accurate-mass. Against a
 unit-mass library the measured spectrum is binned to nominal masses (n - 0.3 <= m < n + 0.7); an accurate-mass
 library is matched within max(3 mDa, 10 ppm). Scores on weights intensity^0.6 x m/z^3: `match` (both spectra in
-full) and `reverse` (measured peaks without a library partner left out). Records outside `--ri-tol` of the
-compound's index are not candidates (default 20 for alkane, 3000 for FAME indices); records without an index
-stay candidates. Ranked by `match`; a best hit at `--min-similarity` (0.7) or more becomes the annotation.
+full) and `reverse` (measured peaks without a library partner left out); peaks of one nominal mass add up on both
+sides, and a hit needs 3 or more ions in common. Records outside `--ri-tol` of the compound's index are not
+candidates (default 20 for alkane, 3000 for FAME indices); records without an index (or an index of 0 or below, as
+MS-DIAL exports write -1) stay candidates. Ranked by `match`; a best hit at `--min-similarity` (0.7) or more becomes
+the annotation. Unit-mass search over an inverted index of the library (1.4 s for 3,491 compounds against the
+28,220 records of MS-DIAL's FiehnRI library on 8 cores).
 
 ## Outputs (`OUT/gc/`)
 
@@ -242,10 +261,10 @@ stay candidates. Ranked by `match`; a best hit at `--min-similarity` (0.7) or mo
 | `spectra.msp` | the reference spectrum of every compound (accurate m/z, base peak 999, RI, RT) |
 | `identifications.tsv` | every listed hit (match >= 0.3, up to 10 per compound and library) |
 | `hit_spectra.npz` | the library spectra of each compound's three best hits (compound_id, rank, off, mz, inten), for the viewer |
-| `ladder.tsv` | the ladder compounds found per file: carbon, ri, rt, rt_corr, component, molecular_ion |
+| `ladder.tsv` | the ladder compounds found per file: carbon, ri, rt, rt_corr, component, molecular_ion, in_map |
 | `components/<file>.tsv` | the file's components: rt, bounds, n_features, n_ions, n_shared_ions, base and quantifier ion, tic, model_r, apex_tol_s, rt_corr, ri, compound_id |
 | `components/<file>.npz` | their spectra: off, mz, abundance, shared; and model profiles (model_off, model: maximum 1, on the component's scans scan_min..scan_max) |
-| `components/<file>.features.tsv` | per picked ion: component_id (-1 none), model_r, shared |
+| `components/<file>.features.tsv` | per picked ion: component_id (-1 none), model_r, shared, and its group_id, mz, rt, scan_apex |
 | `params.json` | settings, each file's calibration (tolerances, isotope pairs), ladder notes, timings |
 
 Numbers are written with six significant digits, m/z columns (`quant_mz`, `base_mz`) to 1e-5.

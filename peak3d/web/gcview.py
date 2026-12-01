@@ -11,7 +11,10 @@ Block (header["kind"] == "peak3d-gc"), n compounds in retention order, N files:
            component's model)
   q        n x N, row-major: the quantifier's abundance in each file (nan: compound not found there)
   h_*      library hits, best first per compound: off (n + 1), rank, match, reverse, nmatch, lri, dri, spec (index
-           of the hit's library spectrum, -1: not stored); hs_off / hs_mz / hs_in: those spectra"""
+           of the hit's library spectrum, -1: not stored); hs_off / hs_mz / hs_in: those spectra
+  l_*      the ion table's link to the compounds (search.ion_links): per aligned ion whose own component is part of a
+           compound, gid (its group_id), cmp (that compound's row; the one it belongs to in most files), nf (files
+           where it belongs to it), np (files where it belongs to any compound)"""
 from __future__ import annotations
 
 import gzip
@@ -24,7 +27,7 @@ import pandas as pd
 from .. import __version__
 from . import bundle
 
-FORMAT = 1
+FORMAT = 2                 # 2: l_* (the ions' compounds), summary.search
 TRACE_IONS = 8             # ions per chromatogram plot: the quantifier and the most abundant others
 TEXT = ("name", "formula", "inchikey")
 # files of <output>/gc the app offers for download
@@ -42,8 +45,10 @@ def has_gc(output) -> bool:
 def stamp(output) -> tuple:
     """changes when the GC results do (the server's and the report's cache key)"""
     d = gc_dir(output)
+    t = Path(output) / "aligned_feature_table.tsv"       # the ions' links to the compounds
     return tuple((d / n).stat().st_mtime_ns if (d / n).exists() else 0
-                 for n in ("compounds.tsv", "compound_table.tsv", "identifications.tsv", "hit_spectra.npz"))
+                 for n in ("compounds.tsv", "compound_table.tsv", "identifications.tsv", "hit_spectra.npz",
+                           "params.json")) + (t.stat().st_mtime_ns if t.exists() else 0,)
 
 
 def _table(path: Path, text=()) -> pd.DataFrame:
@@ -145,12 +150,29 @@ def build(output) -> bytes:
                        "h_spec": spec, "hs_off": hs_off, "hs_mz": hs_mz, "hs_in": hs_in})
         hits_head = {c: hits[c].tolist() if c in hits else [""] * len(hits) for c in TEXT + ("library",)}
 
+    # each aligned ion's compound (an output whose per-file tables are gone has none)
+    try:
+        from ..gc.search import ion_links
+        links = ion_links(output)
+    except (OSError, ValueError, KeyError):
+        links = pd.DataFrame(columns=["group_id", "compound_id", "n_files", "n_picked"])
+    row_of = pd.Series(np.arange(n), index=arrays["c_id"].astype(np.int64))
+    lrow = row_of.reindex(links["compound_id"].to_numpy(np.int64)).to_numpy()
+    ok = np.isfinite(lrow.astype(np.float64)) if len(lrow) else np.zeros(0, bool)
+    arrays.update({"l_gid": links["group_id"].to_numpy(np.int64)[ok].astype(np.int32),
+                   "l_cmp": lrow[ok].astype(np.int32), "l_nf": links["n_files"].to_numpy(np.int64)[ok].astype(np.int16),
+                   "l_np": links["n_picked"].to_numpy(np.int64)[ok].astype(np.int16)})
+
     p = json.loads((d / "params.json").read_text()) if (d / "params.json").exists() else {}
     run = json.loads((output / "params.json").read_text()) if (output / "params.json").exists() else {}
     summary = {k: p.get(k) for k in ("peak3d_version", "n_files", "n_components", "n_compounds", "rt_tol_min", "min_presence",
                                      "ladder", "ladder_table", "n_ladder", "min_similarity", "ri_tol", "stage_times_s",
                                      "unit_mass")}
     summary["libraries"] = [Path(x).name for x in p.get("libraries") or []]
+    summary["library_paths"] = [str(x) for x in p.get("libraries") or []]
+    sr = p.get("search") or {}
+    summary["search"] = {k: sr.get(k) for k in ("libraries", "ri_tol", "search_s", "n_annotated", "min_matched", "searched")}
+    summary["ri_type"] = p.get("ri_type") or "semi"
     summary["picked_in"] = run.get("mode")
     header = {"format": FORMAT, "kind": "peak3d-gc", "title": output.resolve().name, "viewer_version": __version__,
               "n": n, "stems": stems, "digits": digits, "summary": summary,

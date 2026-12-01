@@ -255,6 +255,9 @@ def build_parser():
     p.add_argument("--min-presence", type=_positive(int), default=2,
                    help="a compound is reported when found in at least this many files (capped at the file count; "
                         "default 2)")
+    p.add_argument("--search-only", action="store_true",
+                   help="only search the compounds of an earlier gc run again, in --library (no deconvolution; "
+                        "the retention index found then is kept, the --ri-* ladder options are not used)")
 
     p = sub.add_parser("demo", help="process three synthetic LC-MS/MS runs and search a demo library (checks an installation)")
     p.add_argument("--output", type=Path, required=True, help="writes OUT/demo_mzml/, OUT/demo_library.msp and OUT/peak3d_out/")
@@ -403,8 +406,15 @@ def main(argv=None):
             print(f"[peak3d] gc: this output was picked in {picked} mode; `peak3d process --mode gc` also keeps "
                   "fragment peaks that ride on a background of the same ion", flush=True)
         try:
-            gc_pipeline.run(args.output, args.cores, args.cache_dir, args.ri_ladder, args.ri_carbons, args.ri_table,
-                            args.library, args.min_similarity, args.ri_tol, args.ri_type, args.min_presence)
+            if args.search_only:
+                if not args.library:
+                    sys.exit("--search-only needs --library")
+                from .gc.search import search_output
+                done = search_output(args.output, args.library, args.min_similarity, args.ri_tol, args.ri_type)
+                print(f"[peak3d] gc: {done['n_annotated']} compounds annotated ({done['search_s']} s)", flush=True)
+            else:
+                gc_pipeline.run(args.output, args.cores, args.cache_dir, args.ri_ladder, args.ri_carbons, args.ri_table,
+                                args.library, args.min_similarity, args.ri_tol, args.ri_type, args.min_presence)
         except (FileNotFoundError, ValueError) as e:
             sys.exit(str(e))
         from .web.report import refresh_gc

@@ -3,9 +3,11 @@ block of their own (gcview), the server serves it with the chromatograms of a co
 carries it."""
 import gzip
 import json
+import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -219,9 +221,162 @@ def test_compounds_tab_in_the_scripts():
     output, and the app fetches the compounds and their chromatograms"""
     gc, viewer, app, plot, page = ((STATIC / f).read_text(encoding="utf-8") for f in ("gc.js", "viewer.js", "app.js", "plot.js", "report.html"))
     assert "gc.js" in report.SCRIPTS and report.SCRIPTS.index("gc.js") < report.SCRIPTS.index("viewer.js")
-    assert "P3.gc = { Compounds, render, table, msp }" in gc and '"Quantifier m/z"' in gc and "P3.plot.mirror" in gc
+    assert "P3.gc = { Compounds, render, table, msp, searchCard, ionColumn }" in gc and '"Quantifier m/z"' in gc and "P3.plot.mirror" in gc
     assert 'G ? [["compounds", "science", "Compounds"]]' in viewer and 'G ? "compounds" : "overview"' in viewer
     assert "/api/results/gc?path=" in app and '"/api/results/gc/trace"' in app and "gcTrace" in app
     assert 'mode: [["lc", "LC-MS"], ["gc", "GC-MS (EI)"]]' in app and "GC_FIELDS" in app
     assert "precLabel" in plot and "mzDigits" in plot
     assert 'id="peak3d-gc"' in page and "P3.viewer.mount(el, bundle, { gc })" in page
+
+
+# ---------------------------------------------------------------- the search of the deconvolved spectra (no MS2)
+def _copy(study, tmp_path):
+    """a copy of the study's output, for tests that search it again (the module's output stays as built)"""
+    dst = tmp_path / "out"
+    shutil.copytree(study["out"], dst)
+    return dst
+
+
+def test_every_ion_links_to_its_compound(study):
+    from peak3d.gc.search import ion_links
+    out = study["out"]
+    hd, a = bundle.unpack(gcview.build(out))
+    t = pd.read_csv(out / "aligned_feature_table.tsv", sep="\t", usecols=["group_id", "mz", "rt"])
+    links = ion_links(out)
+    assert len(a["l_gid"]) == len(links) > 0 and set(a["l_gid"].tolist()) <= set(t["group_id"].tolist())
+    assert a["l_cmp"].min() >= 0 and a["l_cmp"].max() < hd["n"] and np.all(a["l_nf"] >= 1) and np.all(a["l_np"] >= a["l_nf"])
+    # an annotated compound: its quantifier ion's row links to it, in all three files
+    k = next(k for k in range(hd["n"]) if hd["name"][k])
+    near = t[(np.abs(t["mz"] - a["c_qmz"][k]) < 0.01) & (np.abs(t["rt"] - a["c_rt"][k]) < 0.02)]
+    gid = int(near["group_id"].iloc[0])
+    j = int(np.flatnonzero(a["l_gid"] == gid)[0])
+    assert a["l_cmp"][j] == k and a["l_nf"][j] == 3
+
+
+def test_ion_links_from_the_feature_tables_of_an_older_output(study, tmp_path):
+    # an output made before the GC stage kept the ions' rows in its own table: read from the feature tables
+    from peak3d.gc.search import ion_links
+    out = _copy(study, tmp_path)
+    for f in (out / "gc" / "components").glob("*.features.tsv"):
+        t = pd.read_csv(f, sep="\t")
+        assert {"group_id", "mz", "rt", "scan_apex"} <= set(t.columns)
+        t[["feature_id", "component_id", "model_r", "shared"]].to_csv(f, sep="\t", index=False)
+    new = ion_links(study["out"]).sort_values("group_id").reset_index(drop=True)
+    old = ion_links(out).sort_values("group_id").reset_index(drop=True)
+    pd.testing.assert_frame_equal(new, old)
+
+
+def test_ion_spectra_lists_each_files_spectrum_with_its_hits(study):
+    from peak3d.gc.search import ion_spectra
+    out = study["out"]
+    hd, a = bundle.unpack(gcview.build(out))
+    k = next(k for k in range(hd["n"]) if hd["name"][k])
+    j = int(np.flatnonzero(a["l_cmp"] == k)[0])
+    t = ion_spectra(out, int(a["l_gid"][j]))
+    assert t["searched"] and t["libraries"] == ["ei.msp"] and sorted(f["file"] for f in t["files"]) == sorted(SCALE)
+    json.dumps(t, allow_nan=False)                         # what the server sends: plain JSON
+    for f in t["files"]:
+        first = f["spectra"][0]
+        assert first["own"] and first["compound_id"] == int(a["c_id"][k]) and first["ion_rel"] > 0
+        assert len(first["mz"]) == len(first["ab"]) == len(first["shared"]) and np.all(np.diff(first["mz"]) > 0)
+        assert first["hits"] and first["hits"][0]["name"] == hd["name"][k] and first["hits"][0]["match"] > 0.9
+        for sp in f["spectra"]:
+            for x in sp["hits"]:
+                assert 0 <= x["spec"] < len(t["library_spectra"]) and x["n_matched"] >= 3
+    # the reference file's spectrum is the compound's, and scores as the compound did
+    ref = next(f for f in t["files"] if f["file"] == hd["ref_file"][k])["spectra"][0]
+    assert ref["hits"][0]["match"] == pytest.approx(float(a["c_match"][k]), abs=1e-3)
+    assert ion_spectra(out, -5)["files"] == []
+
+
+def test_search_again_on_the_finished_output(study, tmp_path):
+    from peak3d.gc.search import search_output
+    out = _copy(study, tmp_path)
+    before = pd.read_csv(out / "gc" / "compounds.tsv", sep="\t")
+    # no library: every annotation goes
+    done = search_output(out, [])
+    comp = pd.read_csv(out / "gc" / "compounds.tsv", sep="\t")
+    assert done["n_annotated"] == 0 and comp["name"].isna().all() and not (out / "gc" / "hit_spectra.npz").exists()
+    assert json.loads((out / "gc" / "params.json").read_text())["libraries"] == []
+    # the library again, with a strict threshold: fewer or the same annotated, each the same as before
+    done = search_output(out, [study["lib"]], min_similarity=0.999)
+    comp = pd.read_csv(out / "gc" / "compounds.tsv", sep="\t")
+    named = comp["name"].notna()
+    assert done["n_annotated"] == int(named.sum()) <= 6
+    assert (comp.loc[named, "name"] == before.loc[named, "name"]).all()
+    p = json.loads((out / "gc" / "params.json").read_text())
+    assert p["min_similarity"] == 0.999 and p["libraries"] == [str(study["lib"])] and p["search"]["n_annotated"] == done["n_annotated"]
+    assert p["ri_tol"] == 20.0 and p["n_compounds"] == len(comp) and "deconvolution" in p       # the rest of the run kept
+    # and as the run had it
+    done = search_output(out, [study["lib"]], min_similarity=0.7)
+    comp = pd.read_csv(out / "gc" / "compounds.tsv", sep="\t")
+    assert done["n_annotated"] == 6 and comp["name"].fillna("").tolist() == before["name"].fillna("").tolist()
+    np.testing.assert_allclose(comp["match"].fillna(-1), before["match"].fillna(-1), atol=1e-4)
+    tab = pd.read_csv(out / "gc" / "compound_table.tsv", sep="\t")
+    assert tab["name"].fillna("").tolist() == comp["name"].fillna("").tolist()
+    assert list(tab.columns[5:]) == list(SCALE)
+    ids = pd.read_csv(out / "gc" / "identifications.tsv", sep="\t")
+    assert set(ids.loc[ids["rank"] == 1, "compound_id"]) >= set(comp.loc[comp["name"].notna(), "compound_id"])
+    msp = (out / "gc" / "spectra.msp").read_text()
+    assert sum(1 for ln in msp.splitlines() if ln.startswith("Name: compound ") and " | compound " in ln) == 6
+    hd, a = bundle.unpack(gcview.build(out))
+    assert sum(bool(x) for x in hd["name"]) == 6 and hd["summary"]["search"]["n_annotated"] == 6
+
+
+def test_search_again_from_the_command_line(study, tmp_path):
+    out = _copy(study, tmp_path)
+    r = _run("gc", str(out), "--search-only", "--library", str(study["lib"]), "--min-similarity", "0.95")
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "compounds annotated" in r.stdout and "deconvolution:" not in r.stdout
+    assert json.loads((out / "gc" / "params.json").read_text())["min_similarity"] == 0.95
+    r = _run("gc", str(out), "--search-only")
+    assert r.returncode != 0 and "needs --library" in r.stderr
+
+
+def test_search_and_ion_spectra_through_the_server(study, tmp_path):
+    out = _copy(study, tmp_path)
+    lib = tmp_path / "ei.msp"                     # inside the folder the server may read
+    shutil.copy(study["lib"], lib)
+    httpd, url = server.make_server("127.0.0.1", 0, root=tmp_path, token="t0ken")
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = url.split("?")[0].rstrip("/")
+    q = urllib.request.quote(str(out))
+    try:
+        code, raw = _get(f"{base}/api/results/gc?path={q}")
+        hd, a = bundle.unpack(gzip.decompress(raw))
+        k = next(k for k in range(hd["n"]) if hd["name"][k])
+        gid = int(a["l_gid"][np.flatnonzero(a["l_cmp"] == k)[0]])
+        code, raw = _get(f"{base}/api/results/gc/ion", body={"path": str(out), "group_id": gid})
+        t = json.loads(raw)
+        assert code == 200 and len(t["files"]) == 3 and t["files"][0]["spectra"][0]["hits"]
+        assert _get(f"{base}/api/results/gc/ion", body={"path": str(out), "group_id": "x"})[0] == 400
+        # a stricter search: the block that follows has the new annotations, the report too
+        code, raw = _get(f"{base}/api/results/gc/identify", body={"path": str(out), "libraries": [str(lib)], "min_score": 0.999})
+        done = json.loads(raw)
+        assert code == 200 and done["libraries"][0]["name"] == "ei.msp"
+        code, raw = _get(f"{base}/api/results/gc?path={q}")
+        hd2, _ = bundle.unpack(gzip.decompress(raw))
+        assert hd2["summary"]["min_similarity"] == 0.999 and sum(bool(x) for x in hd2["name"]) == done["n_annotated"]
+        for _ in range(120):                     # the report is rewritten in the background
+            rhd, _ = bundle.unpack(gzip.decompress(report.read_gc(out / "report.html")))
+            if rhd["summary"]["min_similarity"] == 0.999:
+                break
+            time.sleep(0.5)
+        assert rhd["summary"]["min_similarity"] == 0.999
+        bad = [{"path": str(out), "libraries": [str(out / "gc" / "compounds.tsv")]},
+               {"path": str(out), "libraries": "x.msp"},
+               {"path": str(out), "libraries": [str(lib)], "min_score": 2},
+               {"path": str(out), "libraries": [str(lib)], "ri_tol": -1}]
+        for b in bad:
+            assert _get(f"{base}/api/results/gc/identify", body=b)[0] == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_gc_search_in_the_scripts():
+    gc, viewer, app = ((STATIC / f).read_text(encoding="utf-8") for f in ("gc.js", "viewer.js", "app.js"))
+    assert "function searchCard(G, ctx)" in gc and "function ionColumn(G, gid, ctx)" in gc and "peak3d-ei-libraries" in gc
+    assert "gcSearch()" in viewer and "P3.gc.ionColumn(" in viewer and '["gcc", "Compound", true]' in viewer
+    assert '"/api/results/gc/identify"' in app and '"/api/results/gc/ion"' in app and "gcIdentify, gcIon" in app
+    assert 'const MS2_ONLY = ["library", "similarity"]' in app       # GC-MS mode: the library field is the EI one

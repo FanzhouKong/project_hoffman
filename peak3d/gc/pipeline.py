@@ -3,11 +3,13 @@ or `peak3d pick`). Everything is written to OUTPUT/gc/; no file of the LC output
 
   components/<file>.tsv           the file's components (deconv.Deconv.components, plus rt_corr and ri)
   components/<file>.npz           their spectra (off, mz, abundance, shared)
-  components/<file>.features.tsv  per picked ion: component, correlation with its model, shared flag
+  components/<file>.features.tsv  per picked ion: component, correlation with its model, shared flag (and its
+                                  group_id, mz, rt, scan_apex from the feature table)
   compounds.tsv                   components matched across files: one row per compound, with its best library hit
   compound_table.tsv              compound x file: abundance of the compound's quantifier ion
   spectra.msp                     one spectrum per compound (from the file where it is strongest)
-  ladder.tsv                      the retention-index ladder found in each file
+  ladder.tsv                      the retention-index ladder found in each file (in_map: the entry is part of the
+                                  study's map; _study_map)
   identifications.tsv             the listed library hits of every compound
   hit_spectra.npz                 the library spectra of each compound's best hits (for the viewer)
   params.json                     settings, per-file calibration and timings
@@ -45,7 +47,6 @@ MERGE_COVER = 1 / 3        # ... carrying at least this share of each reference 
                            # MRH truth (54 compounds) it joins one compound split over two rows and joins no two truth
                            # compounds; on the 22 LECO CSF runs 139 of 200 complementary same-quantifier pairs qualify
 QUANT_TOL, QUANT_PPM = 0.003, 10.0
-HIT_SPECTRA = 3            # library spectra kept per compound, best hits first (the viewer's head-to-tail plot)
 
 
 def log(msg):
@@ -85,9 +86,14 @@ def _deconv_one(job):
     out = Path(out_dir)
     np.savez(out / f"{stem}.npz", off=d.off, mz=d.mz, abundance=d.abundance, shared=d.shared,
              model_off=d.model_off, model=d.model.astype(np.float32))
-    pd.DataFrame({"feature_id": feats["feature_id"].values, "component_id": d.feature_component,
-                  "model_r": np.round(d.feature_r, 4), "shared": d.feature_shared.astype(np.int8)}) \
-        .to_csv(out / f"{stem}.features.tsv", sep="\t", index=False)
+    # with the ion's aligned row, m/z (as the feature table has it), apex time and scan: what the viewer's ion links
+    # and ion spectra need, without reading the whole feature table again (gc.search.ion_index)
+    ft = pd.DataFrame({"feature_id": feats["feature_id"].values, "component_id": d.feature_component,
+                       "model_r": np.round(d.feature_r, 4), "shared": d.feature_shared.astype(np.int8)})
+    for c in ("group_id", "mz", "rt", "scan_apex"):
+        if c in feats:
+            ft[c] = feats[c].values
+    ft.to_csv(out / f"{stem}.features.tsv", sep="\t", index=False, float_format="%.10g")
     _write(d.components, out / f"{stem}.tsv")
     info = dict(d.info)
     info.pop("params", None)
@@ -234,9 +240,9 @@ def _corrected(output: Path, stem: str, t):
     return np.interp(t, w["rt_native"].values, w["rt_corr"].values)
 
 
-def _ladders(stems, comps, spectra, kind, carbons, table, unit=False):
+def _ladders(stems, comps, spectra, kind, carbons, table, unit=False, mz_lo=None):
     """per-file ladder tables (rt native, rt_corr) and notes; table: a user ladder (applies to every file's
-    corrected time axis)"""
+    corrected time axis); mz_lo: each file's lowest m/z (a ladder ion below it was not acquired)"""
     if table is not None:
         t = table.assign(file="", rt_corr=table["rt"], component=-1, series=np.nan, molecular_ion=False)
         return t, ["ladder read from the table given"]
@@ -244,7 +250,8 @@ def _ladders(stems, comps, spectra, kind, carbons, table, unit=False):
     for s in stems:
         c = comps[s]
         off, mz, ab = spectra[s]
-        t, note = RI.find_ladder(c["rt"].values, off, mz, ab, kind, carbons, unit=unit)
+        t, note = RI.find_ladder(c["rt"].values, off, mz, ab, kind, carbons, unit=unit,
+                                 mz_lo=(mz_lo or {}).get(s, 0.0))
         if len(t):
             t = t.assign(file=s, rt_corr=np.interp(t["rt"].values, c["rt"].values, c["rt_corr"].values)
                          if len(c) > 1 else t["rt"].values)
@@ -254,30 +261,30 @@ def _ladders(stems, comps, spectra, kind, carbons, table, unit=False):
     return (pd.concat(rows, ignore_index=True)[cols] if rows else pd.DataFrame(columns=cols)), notes
 
 
+CONSENSUS_GAP = 1 / 3      # a file's ladder member this share of the gap to a neighbouring member or more away from
+                           # the member's median over the files is left out of the map (_study_map)
+
+
 def _study_map(ladder: pd.DataFrame):
-    """one RT -> RI map on the corrected time axis: the median corrected time of every ladder member"""
+    """one RT -> RI map on the corrected time axis: the median corrected time of every ladder member. Each file names
+    its members on its own; one whose molecular ion is missing there can be named after a fragment of it that is
+    another member's molecular ion (a long FAME holds weak ions at the molecular masses of the shorter ones), which
+    puts that member a ladder step or more from where the other files have it. Such an entry (CONSENSUS_GAP) is
+    left out, and the median taken again. Returns (map or None, which rows of the ladder it rests on)."""
+    used = np.ones(len(ladder), bool)
     if len(ladder) == 0:
-        return None
+        return None, used
     g = ladder.groupby("ri")["rt_corr"].median().sort_values()
+    if len(g) >= 2 and ladder.groupby("ri").size().max() > 2:
+        gap = np.diff(g.values)
+        near = pd.Series(np.minimum(np.concatenate([[np.inf], gap]), np.concatenate([gap, [np.inf]])), index=g.index)
+        d = (ladder["rt_corr"] - ladder["ri"].map(g)).abs()
+        used = (d <= CONSENSUS_GAP * ladder["ri"].map(near)).to_numpy(bool)
+        g = ladder[used].groupby("ri")["rt_corr"].median().sort_values()
     g = g[np.concatenate([[True], np.diff(g.values) > 0])]
     if len(g) < 2 or np.any(np.diff(g.index.values) <= 0):
-        return None
-    return RI.RIMap(g.values, g.index.values)
-
-
-def _hit_spectra(path: Path, hits: pd.DataFrame, libraries) -> None:
-    """the library spectra of these hits (their records in libraries[hit _lib]) as one file: compound_id and rank
-    per spectrum, then off / mz / inten"""
-    mzs, its, counts = [], [], []
-    for k, i in zip(hits["_lib"].to_numpy(np.int64), hits["library_index"].to_numpy(np.int64)):
-        lib = libraries[k]
-        a, b = int(lib.off[i]), int(lib.off[i + 1])
-        mzs.append(np.asarray(lib.mz[a:b], np.float64))
-        its.append(np.asarray(lib.inten[a:b], np.float32))
-        counts.append(b - a)
-    np.savez(path, compound_id=hits["compound_id"].to_numpy(np.int64), rank=hits["rank"].to_numpy(np.int64),
-             off=np.concatenate([[0], np.cumsum(counts)]).astype(np.int64),
-             mz=np.concatenate(mzs) if mzs else np.zeros(0), inten=np.concatenate(its) if its else np.zeros(0, np.float32))
+        return None, used
+    return RI.RIMap(g.values, g.index.values), used
 
 
 def run(output, cores: int = 1, cache_dir=None, ladder: str | None = None, carbons=None, ladder_table=None,
@@ -418,14 +425,17 @@ def run(output, cores: int = 1, cache_dir=None, ladder: str | None = None, carbo
         comps[s]["ri"] = np.nan
     if kind or table is not None:
         lad, notes = _ladders(stems, comps, spectra, kind, RI.parse_carbons(carbons) if isinstance(carbons, str) else carbons,
-                              table, unit)
-        rimap = _study_map(lad)
+                              table, unit, {i["file"]: float(i.get("mz_lo") or 0.0) for i in infos})
+        rimap, used = _study_map(lad)
+        lad["in_map"] = used
         if rimap is None:
             log("retention index: no ladder found, no index assigned")
         else:
             n_files_l = lad["file"].nunique() if table is None else 0
+            n_out = int((~used).sum())
             log(f"retention index: {len(rimap.rt)} ladder compounds" +
-                (f", found in {n_files_l} of {len(stems)} files" if table is None else " from the table"))
+                (f", found in {n_files_l} of {len(stems)} files" if table is None else " from the table") +
+                (f"; {n_out} file entries far from the member's time in the other files left out" if n_out else ""))
             r, ex = rimap.ri_at(compounds["rt"].values)
             compounds["ri"], compounds["ri_extrapolated"] = np.round(r, 2), ex
             for s in stems:
@@ -434,42 +444,14 @@ def run(output, cores: int = 1, cache_dir=None, ladder: str | None = None, carbo
         for n in notes[:20]:
             log(n)
 
-    # 5. library search
-    hits = pd.DataFrame(columns=["compound_id"] + L.HIT_COLUMNS[1:])
-    for c in ("name", "formula", "inchikey"):
-        compounds[c] = ""
-    for c in ("match", "reverse", "library_ri", "delta_ri"):
-        compounds[c] = np.nan
+    # 5. library search (search.annotate: the app's Identity search runs it again on the finished output)
+    from .search import annotate
     libs = [Path(p) for p in ([library] if isinstance(library, (str, Path)) else (library or []))]
-    (gc_dir / "hit_spectra.npz").unlink(missing_ok=True)          # an earlier search's
-    if libs and len(compounds):
-        tic = time.perf_counter()
-        SP = search or L.SearchParams()
-        SP.unit_mass = unit                       # nominal-mass spectra: compared by nominal mass in any library
-        if rimap is not None and not np.isfinite(SP.ri_tol):
-            SP.ri_tol = float(ri_tol) if ri_tol is not None else RI.RI_TOL.get(kind or "", float("nan"))
-        elif ri_tol is not None:
-            SP.ri_tol = float(ri_tol)
-        mz_range = (min(i["mz_lo"] for i in infos), max(i["mz_hi"] for i in infos))
-        parts, loaded = [], []
-        for p in libs:
-            lib = L.load(p, gc_dir / ".library_cache", ri_type)
-            h = L.search(c_off, c_mz, c_ab, lib, compounds["ri"].values, SP, mz_range, p.name)
-            h["_lib"] = len(loaded)
-            loaded.append(lib)
-            parts.append(h)
-            log(f"library {p.name}: {len(lib)} spectra ({'unit' if lib.nominal else 'accurate'} mass, "
-                f"{int(np.isfinite(lib.ri).sum())} with a retention index), {h['query'].nunique()} compounds with a hit")
-        hits = pd.concat(parts, ignore_index=True).sort_values(["query", "match"], ascending=[True, False], kind="stable")
-        hits["rank"] = hits.groupby("query").cumcount() + 1
-        hits = hits.rename(columns={"query": "compound_id"})
-        _hit_spectra(gc_dir / "hit_spectra.npz", hits[hits["rank"] <= HIT_SPECTRA], loaded)
-        hits = hits.drop(columns="_lib")
-        top = hits[(hits["rank"] == 1) & (hits["match"] >= min_similarity)].set_index("compound_id")
-        for c in ("name", "formula", "inchikey", "match", "reverse", "library_ri", "delta_ri"):
-            compounds.loc[top.index, c] = top[c].values
-        times["search_s"] = round(time.perf_counter() - tic, 3)
-        log(f"{len(top)} of {len(compounds)} compounds annotated at match >= {min_similarity:g} ({times['search_s']} s)")
+    hits, done = annotate(compounds, c_off, c_mz, c_ab, libs, gc_dir, unit,
+                          (min(i["mz_lo"] for i in infos), max(i["mz_hi"] for i in infos)), kind, min_similarity,
+                          ri_tol, ri_type, search)
+    if libs:
+        times["search_s"] = done["search_s"]
 
     # 6. write
     for s in stems:
@@ -484,7 +466,8 @@ def run(output, cores: int = 1, cache_dir=None, ladder: str | None = None, carbo
     summary = dict(peak3d_version=__version__, n_files=len(stems), n_components=int(len(gid)), n_compounds=int(len(compounds)),
                    rt_tol_min=rt_tol, min_presence=need, ladder=kind, ladder_table=str(ladder_table) if ladder_table else None,
                    n_ladder=int(len(rimap.rt)) if rimap is not None else 0, libraries=[str(p) for p in libs],
-                   min_similarity=min_similarity, ri_tol=SP.ri_tol if libs and np.isfinite(SP.ri_tol) else None,
+                   min_similarity=min_similarity, ri_tol=done["ri_tol"] if libs else None, ri_type=ri_type,
+                   search=dict(done, searched=time.strftime("%Y-%m-%d %H:%M:%S")) if libs else {},
                    unit_mass=unit,
                    deconvolution=asdict(D), files=infos, ladder_notes=notes, stage_times_s=times)
     (gc_dir / "params.json").write_text(json.dumps(summary, indent=1, default=str))

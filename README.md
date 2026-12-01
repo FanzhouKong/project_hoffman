@@ -38,7 +38,7 @@ results**. The first run compiles Mosa (about a minute); later runs start at onc
 computer.
 
 **GC-MS (preview)**: the pre-release
-[Mosa v1.4.0b4](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.4.0b4), built from the `gc-support`
+[Mosa v1.4.0b5](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.4.0b5), built from the `gc-support`
 branch, adds a GC-MS mode for electron-ionisation data: centroided mzML, or ANDI-MS netCDF files (`.cdf`, the usual
 export of GC-MS instruments), which are read as they are; unit-resolution runs (masses on a 0.05 Da grid, or one
 centroid per nominal mass whose value slides as compounds elute) are reported at nominal masses
@@ -51,7 +51,10 @@ in a hole is flagged `hole_apex`, a top clipped by detector overload `saturated`
 list such runs' single ions at their nominal mass (`mz`; `mz_scaled` = the value the traces are read at). Set **Acquisition** to **GC-MS (EI)** on the run form (a folder of .cdf files sets it by itself): after picking, each run's ions are deconvolved into compounds, and the results open on a
 **Compounds** tab that lists every compound at its quantifier m/z and retention time, with its spectrum, its ions'
 chromatograms and its abundance in every file. Optional: a retention index from an n-alkane or FAME ladder in the
-runs, and an EI library (.msp) to annotate the compounds. Method and limits: [`peak3d/gc/README.md`](peak3d/gc/README.md).
+runs (found also when the runs start above the FAMEs' m/z 74, as the FiehnLib method's do), and EI libraries (.msp):
+every compound's deconvolved spectrum is searched in them, again from the results page whenever a library or
+setting changes, and the Ions tab shows each ion's deconvolved spectra with their library hits. Method and limits:
+[`peak3d/gc/README.md`](peak3d/gc/README.md).
 The LC-MS workflow in it is the one of 1.3.0.
 
 **Thermo .raw files** work as they are: choose their folder and Mosa first converts them to centroided mzML with

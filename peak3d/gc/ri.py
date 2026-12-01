@@ -12,7 +12,14 @@ the series ions (alkane: C4H9+, C5H11+, C6H13+ at m/z 57.0699, 71.0855, 85.1012;
 accurate mass the molecular ion names the carbon number of a candidate outright (CnH2n+2 at 14.01565 n + 2.01565);
 candidates are then assigned to the expected carbon numbers in elution order, the labelled ones fixed, by the
 order-preserving assignment with the largest summed log intensity. Without labels and with ladder members missing
-the assignment is ambiguous, which the result says."""
+the assignment is ambiguous, which the result says.
+
+A run that did not acquire every series ion (the FiehnLib GC-TOF method scans from m/z 85, so the FAMEs' base peak
+m/z 74 is never seen) is searched with the series ions it did acquire: the strongest of them must then be the
+spectrum's base peak (a FAME's m/z 87 is, once 74 is gone), and since one or two ions say less than the full series,
+only candidates named by their molecular ion count, for FAMEs with their [M-31]+ (loss of OCH3) beside it. On the
+DeepCPR 37-FAME runs cut to m/z >= 85 this finds the same ladder members, at the same carbon numbers, as the full
+runs do (bench/gc/diag/fame_ladder_eval.py, 2026-11-30)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -29,6 +36,8 @@ FAME_RI = {8: 262320, 9: 323120, 10: 381020, 12: 487220, 14: 582620, 16: 668720,
 KINDS = ("alkane", "fame")
 RI_TOL = {"alkane": 20.0, "fame": 3000.0}     # default search window per index scale
 SERIES_SHARE = {"alkane": 0.25, "fame": 0.2}  # the series ions hold at least this share of a ladder compound's spectrum
+BASE_SHARE = 0.9           # an incomplete series: its strongest acquired ion is the base peak (within this share)
+CONFIRM_LOSS = {"fame": C12 + 3 * H + O16}     # ... and a FAME's molecular ion comes with [M - OCH3]+
 MIN_MARKERS = 3
 
 
@@ -117,27 +126,47 @@ def _unit(target: float) -> float:
     return float(np.floor(target + 0.3))
 
 
+def acquired_series(kind: str, mz_lo: float = 0.0, unit: bool = False, ppm: float = 10.0, da: float = 0.003):
+    """(the ladder's series ions the run acquired, all of them?): those at or above mz_lo, the run's lowest m/z
+    (nominal masses for a unit-resolution run)"""
+    ions = ALKANE_IONS if kind == "alkane" else FAME_IONS
+    if unit:
+        ions = [_unit(t) for t in ions]
+        edge = float(mz_lo) - 0.3
+    else:
+        edge = float(mz_lo) - max(da, ppm * 1e-6 * float(mz_lo))
+    got = [t for t in ions if t >= edge]
+    return got, len(got) == len(ions)
+
+
 def candidates(rt, off, mz, ab, kind: str, carbons=None, ppm: float = 10.0, da: float = 0.003,
-               unit: bool = False) -> pd.DataFrame:
+               unit: bool = False, mz_lo: float = 0.0) -> pd.DataFrame:
     """Components that look like a ladder compound: component, rt, series (summed series-ion abundance), share (of
     the spectrum), carbon (from the molecular ion, -1 when none is found among `carbons` or 4..60). unit: the
     spectra hold nominal masses (a unit-resolution run): the ladder's ions are looked up at theirs, and a
     molecular ion counts only when it is stronger than the ion one mass below it (at unit resolution the 13C peak
-    of the fragment C(n)H(2n+1) sits on the molecular mass of the alkane with n carbons)."""
+    of the fragment C(n)H(2n+1) sits on the molecular mass of the alkane with n carbons). mz_lo: the run's lowest
+    m/z; when it leaves out a series ion, the rule for an incomplete series (module text) applies."""
     if kind not in KINDS:
         raise ValueError(f"ladder kind must be one of {KINDS}")
-    ions = ALKANE_IONS if kind == "alkane" else FAME_IONS
+    ions, full = acquired_series(kind, mz_lo, unit, ppm, da)
     at = (lambda t: t) if not unit else _unit
     if unit:
-        ions, ppm, da = [_unit(t) for t in ions], 0.0, 0.25
+        ppm, da = 0.0, 0.25
     search = list(carbons) if carbons else list(range(4, 61))
     rows = []
+    if not ions:
+        return pd.DataFrame(rows, columns=["component", "rt", "series", "share", "carbon", "molecular"])
     for c in range(len(off) - 1):
         m, a = mz[off[c]:off[c + 1]], ab[off[c]:off[c + 1]]
         if len(m) == 0:
             continue
         s = [_abundance_at(m, a, t, ppm, da) for t in ions]
-        if min(s) <= 0 or sum(s) < SERIES_SHARE[kind] * a.sum() or s[0] < s[-1]:
+        if min(s) <= 0 or sum(s) < SERIES_SHARE[kind] * a.sum():
+            continue
+        if full and s[0] < s[-1]:
+            continue
+        if not full and max(s) < BASE_SHARE * float(a.max()):
             continue
         best_n, best_a = -1, 0.0
         for n in search:
@@ -146,6 +175,12 @@ def candidates(rt, off, mz, ab, kind: str, carbons=None, ppm: float = 10.0, da: 
                 continue
             if x > best_a:
                 best_n, best_a = n, x
+        if not full:            # one or two series ions: only a candidate its molecular ion names (and confirms)
+            if best_n < 0:
+                continue
+            loss = CONFIRM_LOSS.get(kind)
+            if loss is not None and _abundance_at(m, a, at(molecular_mz(kind, best_n) - loss), ppm, da) <= 0:
+                continue
         rows.append(dict(component=c, rt=float(rt[c]), series=float(sum(s)), share=float(sum(s) / a.sum()),
                          carbon=best_n, molecular=best_a))
     return pd.DataFrame(rows, columns=["component", "rt", "series", "share", "carbon", "molecular"])
@@ -185,16 +220,21 @@ def assign(cand: pd.DataFrame, carbons) -> np.ndarray:
     return out
 
 
-def find_ladder(rt, off, mz, ab, kind: str, carbons=None, ppm: float = 10.0, da: float = 0.003, unit: bool = False):
+def find_ladder(rt, off, mz, ab, kind: str, carbons=None, ppm: float = 10.0, da: float = 0.003, unit: bool = False,
+                mz_lo: float = 0.0):
     """The ladder of one deconvolved run: (table, note). Table columns: carbon, ri, rt, component, series,
     molecular_ion (True where the molecular ion named the carbon number); empty when fewer than three members
     are found. carbons: the ladder's carbon numbers (default: the FiehnLib set for fame; for alkanes none, and
-    then only candidates named by their molecular ion are used)."""
+    then only candidates named by their molecular ion are used). mz_lo: the run's lowest m/z (candidates)."""
     carbons = list(carbons) if carbons else default_carbons(kind)
     cols = ["carbon", "ri", "rt", "component", "series", "molecular_ion"]
-    cand = candidates(rt, off, mz, ab, kind, carbons or None, ppm, da, unit)
+    series, full = acquired_series(kind, mz_lo, unit, ppm, da)
+    if not series:
+        return pd.DataFrame(columns=cols), f"the run starts at m/z {mz_lo:g}, above every {kind} series ion"
+    part = "" if full else f" (m/z {', '.join(f'{t:g}' for t in series)} only: the run starts at m/z {mz_lo:g})"
+    cand = candidates(rt, off, mz, ab, kind, carbons or None, ppm, da, unit, mz_lo)
     if len(cand) == 0:
-        return pd.DataFrame(columns=cols), f"no {kind} ladder compound found"
+        return pd.DataFrame(columns=cols), f"no {kind} ladder compound found{part}"
     if carbons:
         cand.loc[~cand["carbon"].isin(carbons), "carbon"] = -1
         idx = assign(cand, carbons)
@@ -215,7 +255,7 @@ def find_ladder(rt, off, mz, ab, kind: str, carbons=None, ppm: float = 10.0, da:
     if len(table) < MIN_MARKERS:
         return table.iloc[:0], f"only {len(table)} {kind} ladder compound(s) found"
     n_lab = int(table["molecular_ion"].sum())
-    note = f"{len(table)} {kind} ladder compounds, {n_lab} named by their molecular ion"
+    note = f"{len(table)} {kind} ladder compounds, {n_lab} named by their molecular ion{part}"
     if carbons and len(table) < len(carbons) and n_lab < len(table):
         note += f"; {len(carbons) - len(table)} of the expected {len(carbons)} missing, so the carbon numbers of the " \
                 "unnamed ones are not certain"

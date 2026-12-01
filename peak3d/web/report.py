@@ -147,9 +147,10 @@ def refresh_ids(output, ms2_gz: bytes | None = None) -> bool:
     return True
 
 
-def refresh_gc(output) -> bool:
-    """put the current GC compounds (gcview.blob) into <output>/report.html after `peak3d gc` ran on an output that
-    already has a report, keeping everything else; False when there is no report to update"""
+def refresh_gc(output, gz: bytes | None = None) -> bool:
+    """put the current GC compounds (gcview.blob, or gz when given: the gzip'd block already built) into
+    <output>/report.html after `peak3d gc` ran on an output that already has a report (or a search of its
+    compounds), keeping everything else; False when there is no report to update"""
     output = Path(output)
     rep = output / "report.html"
     if not rep.exists():
@@ -159,7 +160,7 @@ def refresh_gc(output) -> bool:
     if m is None:
         return False
     ms2 = MS2_RE.search(text)
-    gz = gc_blob(output)
+    gz = gz if gz is not None else gc_blob(output)
     page = _page(m.group(1).decode("ascii"), ms2.group(1).decode("ascii") if ms2 else "",
                  f"Mosa · {output.resolve().name}", base64.b64encode(gz).decode("ascii") if gz else "")
     del text

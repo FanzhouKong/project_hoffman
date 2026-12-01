@@ -110,3 +110,45 @@ def test_read_ladder_table(tmp_path):
     assert RI.read_ladder(g)["ri"].tolist() == [1000, 1100]
     with pytest.raises(ValueError):
         RI.read_ladder(f)                                            # carbon numbers need the ladder kind
+
+
+def _fame_from_85(n_c, rt, height, loss=True, molecular=True, unit=False):
+    """a FAME as a run that starts at m/z 85 sees it: m/z 87 its base peak (74 not acquired), [M-31]+, M+"""
+    M = RI.molecular_mz("fame", n_c)
+    mz = [87.04406, 101.05971, 143.10666] + ([M - (12.0 + 3 * RI.H + RI.O16)] if loss else []) + ([M] if molecular else [])
+    rel = [1.0, 0.1, 0.2] + ([0.05] if loss else []) + ([0.04] if molecular else [])
+    mz = np.array(mz)
+    return Compound(f"C{n_c} FAME", rt, height, np.floor(mz + 0.3) if unit else mz, np.array(rel))
+
+
+@pytest.mark.parametrize("unit", [False, True])
+def test_fame_ladder_of_a_run_that_starts_above_mz_74(unit):
+    carbons = [8, 9, 10, 12, 14, 16]
+    lad = [_fame_from_85(n, 2.0 + 0.4 * k, 2e5, unit=unit) for k, n in enumerate(carbons)]
+    rng = np.random.default_rng(4)
+    m, r = random_spectrum(rng, 20)
+    decoys = [
+        Compound("87 base, no molecular ion", 2.1, 3e5, np.array([87.04, 101.06, 129.09, 157.12]), np.array([1.0, 0.3, 0.2, 0.1])),
+        _fame_from_85(18, 4.4, 2e5, loss=False, unit=unit),              # a molecular ion without [M-31]+
+        Compound("87 not the base", 4.8, 3e5, np.array([87.04406, 147.07, RI.molecular_mz("fame", 20) - 31.0184,
+                                                        RI.molecular_mz("fame", 20)]), np.array([0.5, 1.0, 0.05, 0.05])),
+        Compound("X", 2.9, 5e5, np.floor(m + 0.3) if unit else m, r)]
+    rt, off, mz, ab, comps = _csr(lad + decoys)
+    table, note = RI.find_ladder(rt, off, mz, ab, "fame", unit=unit, mz_lo=85.0)
+    assert table["carbon"].tolist() == carbons and table["molecular_ion"].all()
+    assert [comps[k].name for k in table["component"]] == [f"C{n} FAME" for n in carbons]
+    assert "(m/z 87" in note and "only: the run starts at m/z 85" in note
+    # without m/z 74 the full series is not there: a run said to start lower finds nothing
+    assert RI.find_ladder(rt, off, mz, ab, "fame", unit=unit)[0].empty
+    # a run that starts above 87 cannot show a FAME ladder at all
+    t, note = RI.find_ladder(rt, off, mz, ab, "fame", unit=unit, mz_lo=90.0)
+    assert t.empty and "above every fame series ion" in note
+
+
+def test_full_series_rule_unchanged_when_the_run_acquired_mz_74():
+    carbons = [8, 9, 10, 12, 14, 16]
+    lad = [fame(n, 2.0 + 0.4 * k, 2e5) for k, n in enumerate(carbons)]
+    rt, off, mz, ab, _ = _csr(lad)
+    a, _ = RI.find_ladder(rt, off, mz, ab, "fame")
+    b, _ = RI.find_ladder(rt, off, mz, ab, "fame", mz_lo=40.0)
+    assert a.equals(b) and a["carbon"].tolist() == carbons

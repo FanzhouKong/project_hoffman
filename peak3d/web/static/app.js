@@ -43,7 +43,7 @@
     library: "Spectral libraries (.msp or .pkl, optional)", similarity: "Similarity score", min_similarity: "Minimum similarity",
     precursor_ppm: "Precursor tolerance (ppm)", fragment_tol: "Fragment tolerance (Da)", fragment_ppm: "Fragment tolerance (ppm)",
     mode: "Acquisition", ri_ladder: "Retention-index ladder", ri_carbons: "Ladder carbon numbers (optional)", ri_table: "Ladder table (optional)",
-    ei_library: "EI spectral libraries (.msp, optional)", ri_tol: "Retention-index window of the search", ri_type: "Library retention index",
+    ei_library: "Spectral libraries (EI .msp, optional)", ri_tol: "Retention-index window of the search", ri_type: "Library retention index",
   };
   const HELP = {
     cores: "Files are picked in parallel; each worker holds one file in memory (about 0.5–1.5 GB).",
@@ -59,13 +59,16 @@
     ri_ladder: "Find this ladder in the runs to give every compound a retention index: n-alkanes (RI = 100 x carbons) or the FiehnLib FAME markers.",
     ri_carbons: 'Carbon numbers of the ladder, e.g. "10-40" or "8,9,10,12-30:2". Empty: the C8-C30 FiehnLib set for FAMEs; for n-alkanes, the compounds whose molecular ion names their carbon number.',
     ri_table: "A table with the ladder instead of finding it: columns rt (minutes) or rt_s, and ri or carbon.",
-    ei_library: "Unit-mass or accurate-mass EI libraries; each compound's deconvolved spectrum is searched in them, within the retention-index window when the runs have a ladder. The best hit at the minimum similarity becomes the annotation.",
+    ei_library: "GC-MS runs have no MS2: each compound's deconvolved spectrum is searched in these EI libraries (unit or accurate mass, e.g. a FiehnLib or NIST EI .msp), within the retention-index window when the runs have a ladder. The best hit at the minimum similarity becomes the annotation; the results page can search again with other libraries.",
     ri_tol: "Empty: 20 for n-alkane indices, 3000 for FAME indices.",
   };
   // the options of the GC-MS stages: a card of their own, shown (and sent with the run) in GC-MS mode only
   const GC_FIELDS = ["ri_ladder", "ri_carbons", "ri_table", "ei_library", "ri_tol", "ri_type"];
+  // in GC-MS mode the Settings card's library field is the EI one (ei_library): the MS2 library and its similarity
+  // are not shown or sent (EI runs have no MS2 to search; the CLI's --library still takes one for GC-MS/MS)
+  const MS2_ONLY = ["library", "similarity"];
   const gcMode = () => S.kernel === "peak3d" && S.form.mode === "gc";
-  const runOptions = () => (gcMode() ? S.form : Object.fromEntries(Object.entries(S.form).filter(([k]) => !GC_FIELDS.includes(k))));
+  const runOptions = () => Object.fromEntries(Object.entries(S.form).filter(([k]) => (gcMode() ? !MS2_ONLY.includes(k) : !GC_FIELDS.includes(k))));
   const INVERTED = new Set(["no_rt_correction", "no_rt_tracking", "no_gap_fill", "no_report", "no_keep_cache"]);
   const BASIC = ["mode", "cores", "polarity", "quant", "min_score", "ppm", "no_rt_correction", "no_gap_fill", "library", "similarity"];
   const SEGMENTS = { polarity: [[null, "Auto"], ["pos", "Positive"], ["neg", "Negative"]], quant: [["height", "Height"], ["area", "Area"]],
@@ -229,6 +232,7 @@
     const parts = ["peak3d", ...(S.kernel === "peak3d" ? ["process"] : ["external", "--kernel", S.kernel]), "--input", q(S.input || "<folder>"), "--output", q(S.output || "<folder>")];
     for (const f of schemaOf(S.kernel)) {
       if (GC_FIELDS.includes(f.dest) && !gcMode()) continue;
+      if (MS2_ONLY.includes(f.dest) && gcMode()) continue;
       const v = S.form[f.dest];
       if (f.kind === "flag") { if (v) parts.push(f.flag); }
       else if (f.kind === "list") (v || []).forEach((x) => parts.push(f.flag, q(x)));
@@ -270,6 +274,7 @@
     const cmd = h("code");
     const sumIn = h("dd"), sumOut = h("dd", { style: { fontFamily: "var(--mono)", fontSize: "12px" } }), sumCores = h("dd");
     let cdfHint = false;         // a folder of .cdf files is GC-MS data: the mode is set once per folder (the user can set it back)
+    const fieldEls = {};         // form fields by option name (the library fields change with the mode)
     const refresh = () => {
       cmd.textContent = argvPreview();
       const n = S.inputInfo && S.inputInfo.n_inputs;
@@ -282,10 +287,12 @@
       const bad = !n || needsReader || !S.output || !kst.available || schemaOf(S.kernel).some((f) => S.formErrors[f.dest] && (gcMode() || !GC_FIELDS.includes(f.dest)));
       runBtn.disabled = bad;
       gcCard.style.display = gcMode() ? "" : "none";
+      for (const d of MS2_ONLY) if (fieldEls[d]) fieldEls[d].style.display = gcMode() ? "none" : "";
+      if (fieldEls.ei_library) fieldEls.ei_library.style.display = gcMode() ? "" : "none";
     };
     const gcBox = h("div.form");
     const gcCard = h("section.card.elevated", { style: { display: "none" } }, h("div.card-head", h("h3.title-medium", "GC-MS")),
-      h("p.card-sub.body-small", "After picking, each run's ions are deconvolved into compounds (one spectrum each, quantified on its own strongest unshared ion) and the compounds are matched across the files. Optional: a retention index from a ladder in the runs, and an EI library to annotate the compounds."), gcBox);
+      h("p.card-sub.body-small", "After picking, each run's ions are deconvolved into compounds (one spectrum each, quantified on its own strongest unshared ion) and the compounds are matched across the files. Optional: a retention index from a ladder in the runs, which narrows the search of the EI libraries given under Settings."), gcBox);
 
     const inField = textField("Data folder", S.input, {
       lead: "folder", help: "The folder that holds your .mzML, Thermo .raw or .cdf files",
@@ -356,7 +363,12 @@
         h("span.body-small.muted", { style: { flex: "1", minWidth: "200px" } }, "No mzML files at hand? This writes three small synthetic LC-MS/MS runs, with MS2 spectra and a spectral library to search them, into a peak3d_example folder."))));
 
     const basic = h("div.form"), adv = h("div.form");
-    for (const f of schemaOf(S.kernel)) (GC_FIELDS.includes(f.dest) ? gcBox : BASIC.includes(f.dest) ? basic : adv).appendChild(fieldFor(f, refresh));
+    for (const f of schemaOf(S.kernel)) {
+      const el = fieldEls[f.dest] = fieldFor(f, refresh);
+      // the EI library sits where the MS2 library does (shown in GC-MS mode only), the other GC options in their card
+      (f.dest === "ei_library" ? basic : GC_FIELDS.includes(f.dest) ? gcBox : BASIC.includes(f.dest) ? basic : adv).appendChild(el);
+    }
+    if (fieldEls.library && fieldEls.ei_library) basic.insertBefore(fieldEls.ei_library, fieldEls.library);
     main.appendChild(h("section.card.elevated", h("div.card-head", h("h3.title-medium", "Settings")), basic,
       h("details.expand", { style: { marginTop: "14px" } }, h("summary.state", icon("tune"), "Advanced options", h("span.spacer"), icon("expand_more", "chev")), h("div.form", { style: { padding: "12px 0 0" } }, adv))));
     if (gcBox.children.length) main.appendChild(gcCard);
@@ -578,6 +590,16 @@
       if (S.page !== "results" || S.resultsPath !== path) return;
       gcHead = gc ? gc.header : null;
       const gcTrace = (compound_id, file) => post("/api/results/gc/trace", { path, compound_id, file });
+      // GC-MS: the EI search of the deconvolved spectra (answers with the new compounds block) and the spectra that
+      // hold one ion
+      const gcIdentify = gc ? async (params) => {
+        await post("/api/results/gc/identify", Object.assign({ path }, params));
+        const blk = await P3.loadBundle(await api(`/api/results/gc?path=${enc(path)}`));
+        gcHead = blk.header;
+        addActions(quant, cur);
+        return blk;
+      } : null;
+      const gcIon = gc ? (group_id) => post("/api/results/gc/ion", { path, group_id }) : null;
       const quant = b.header.quant === "area" ? "area" : "height";
       let cur = b.header;              // the header parts the download menu reflects (a search updates them)
       addActions(quant, cur);
@@ -597,7 +619,7 @@
       const ms1 = (group_id, file) => post("/api/results/ms1", { path, group_id, file });
       const eic = (file, mz, ppm, offset, lo, hi) => post("/api/results/eic", Object.assign({ path, file, mz, ppm, offset },
         lo != null && hi != null ? { lo_ppm: lo, hi_ppm: hi } : {}));
-      S.viewer = P3.viewer.mount(holder, b, { tab: S.viewerTab, onTab: (t) => (S.viewerTab = t), exportTable, skip: S.skipBy[path] || [], onSkip, identify, annotate, note, ms1, eic, browseLibrary, methods: S.info.methods || {}, gc, gcTrace });
+      S.viewer = P3.viewer.mount(holder, b, { tab: S.viewerTab, onTab: (t) => (S.viewerTab = t), exportTable, skip: S.skipBy[path] || [], onSkip, identify, annotate, note, ms1, eic, browseLibrary, methods: S.info.methods || {}, gc, gcTrace, gcIdentify, gcIon });
     } catch (e) {
       holder.replaceChildren(h("div.page", h("div.banner.error", { style: { marginTop: "16px" } }, icon("error"), h("div", e.message))));
     }

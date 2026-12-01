@@ -2,6 +2,8 @@
 // process --mode gc), each listed at its quantifier ion's m/z and its retention time, followed by its spectrum, its
 // library hits, its ions' chromatograms (the app only: read from the point-cloud cache) and its abundance in every
 // file. Reads the block peak3d/web/gcview.py packs: the app's /api/results/gc, a report's peak3d-gc block.
+// Also the GC parts of the Ions tab: the EI library search of the deconvolved spectra (searchCard, the app only) and
+// the deconvolved spectra that hold the selected ion (ionColumn).
 (function (P3) {
   "use strict";
   const { h, icon, fixed, int, sci } = P3;
@@ -34,6 +36,15 @@
       this.hasRi = a.c_ri.some((v) => isFinite(v));
       this.hasHits = !!(a.h_off && a.h_rank && a.h_rank.length);
       this.nAnnotated = this.name.filter(Boolean).length;
+      this.searched = !!(this.summary.libraries && this.summary.libraries.length);
+      // the ion table's link: aligned ion (group_id) -> the compound it belongs to in most files
+      this.linkAt = new Map();
+      if (a.l_gid) a.l_gid.forEach((gid, j) => this.linkAt.set(gid, j));
+    }
+    // {row (the compound), nf (files where the ion belongs to it), np (files where it belongs to any compound)} or null
+    link(gid) {
+      const j = this.linkAt.get(gid);
+      return j == null ? null : { row: this.a.l_cmp[j], nf: this.a.l_nf[j], np: this.a.l_np[j] };
     }
     mz(v) { return fixed(v, this.digits); }
     spectrum(k) {
@@ -197,7 +208,7 @@
       s.n_ladder ? `retention index from ${int(s.n_ladder)} ladder compounds${s.ladder ? ` (${s.ladder === "fame" ? "FAMEs" : "n-alkanes"})` : ""}` : null,
       s.libraries && s.libraries.length ? `${int(G.nAnnotated)} annotated at match ≥ ${fixed(s.min_similarity, 2)} (${s.libraries.join(", ")})` : "no EI library searched"].filter(Boolean).join(" · ");
     const note = s.picked_in && s.picked_in !== "gc" ? banner(`These files were picked in ${String(s.picked_in).toUpperCase()} mode; the GC-MS mode also keeps fragment peaks that ride on a continuous background of the same ion.`) : null;
-    const filters = [note, h("p.body-small.muted", { style: { margin: "0 0 8px" } }, facts), h("div.toolbar", searchField, ionField, rtRange),
+    const filters = [note, ctx.searchCard ? ctx.searchCard() : null, h("p.body-small.muted", { style: { margin: "0 0 8px" } }, facts), h("div.toolbar", searchField, ionField, rtRange),
       h("div.toolbar", G.N > 1 ? chip("all", "In every file", "Only the compounds found in every file") : null,
         G.hasHits ? chip("annotated", "Annotated", "Only the compounds with a library annotation") : null, clearBtn, h("span.spacer"), count, dl, dls)];
     const mapCard = card(".elevated.map-card", h("div.section-title.first", h("h3.title-small", "Compound map"),
@@ -346,7 +357,8 @@
       // library hits
       out.push(h("div.section-title", h("h3.title-small", `Library hits${hits.length ? ` (${int(hits.length)})` : ""}`)));
       if (!G.hasHits && !(G.summary.libraries || []).length) {
-        out.push(h("p.body-medium.muted", "No EI library was searched. Give one in the run form's GC-MS card (or `peak3d gc OUT --library LIB.msp`) to annotate the compounds."));
+        out.push(h("p.body-medium.muted", ctx.searchCard ? "No EI library searched yet: add one (.msp) in the Identity search above to annotate the compounds by their deconvolved spectra." :
+          "No EI library was searched. Search one in the app's Identity search, or run `peak3d gc OUT --search-only --library LIB.msp`."));
       } else if (!hits.length) {
         out.push(banner("No library spectrum matched this compound's spectrum" + (isFinite(G.summary.ri_tol) && G.summary.ri_tol != null ? ` within the retention-index window (±${fixed(G.summary.ri_tol, 0)}).` : ".")));
       } else {
@@ -480,5 +492,254 @@
     } else renderDetail(null);
   }
 
-  P3.gc = { Compounds, render, table, msp };
+  // ---------------------------------------------------------------- EI library search (the app only)
+  // One or more EI libraries (.msp), searched with the deconvolved spectrum of every compound (gc.search on the
+  // server); the best hit at the minimum match becomes the compound's annotation, and with it every ion's. The
+  // retention-index window applies when the runs have a ladder. Like the MS2 search, it runs by itself when a
+  // library is added or a setting changes. ctx: { st (kept between redraws), identify(params) -> promise of the
+  // new block, browse(start, done) (optional), onDone(block), alive() }
+  const base = (p) => String(p || "").split(/[\\/]/).filter(Boolean).pop() || "";
+  const savedEi = () => { try { const v = JSON.parse(P3.storeGet("peak3d-ei-libraries") || "[]"); return Array.isArray(v) ? v.filter((x) => typeof x === "string" && x) : []; } catch (e) { return []; } };
+  const sig = (libs, min, riTol) => JSON.stringify([libs, +min, riTol === "" || riTol == null ? null : +riTol]);
+  function searchCard(G, ctx) {
+    const st = ctx.st, s = G.summary;
+    if (!st.init) {
+      st.init = true;
+      st.libraries = (s.library_paths && s.library_paths.length) ? s.library_paths.slice() : savedEi();
+      st.min = s.min_similarity != null ? +s.min_similarity : 0.7;
+      st.riTol = s.ri_tol != null && G.searched ? String(s.ri_tol) : "";
+      st.last = G.searched ? sig(s.library_paths || [], st.min, st.riTol) : null;
+    }
+    const searchedAs = new Map(((s.search && s.search.libraries) || []).map((d) => [d.path, d]));
+    const libList = h("div.lib-rows");
+    const paintLibs = () => libList.replaceChildren(...(st.libraries.length ? st.libraries.map((p) => {
+      const d = searchedAs.get(p);
+      const rm = h("button.icon-btn.state", { type: "button", title: "Remove from the search", "aria-label": `Remove ${base(p)}`,
+        onclick: () => { st.libraries = st.libraries.filter((x) => x !== p); paintLibs(); run(); } }, icon("close"));
+      return h("div.lib-row", { title: p }, icon("description"), h("span.lib-name", base(p)),
+        h("span.lib-n", d && d.n != null ? `${int(d.n)} spectra${d.n_ri ? `, ${int(d.n_ri)} with RI` : ""}` : "not searched yet"), rm);
+    }) : [h("div.lib-none.body-small.muted", "No library yet")]));
+    paintLibs();
+    const add = (paths) => {
+      const fresh = paths.map((p) => String(p).trim()).filter((p) => p && !st.libraries.includes(p));
+      if (!fresh.length) return;
+      st.libraries = st.libraries.concat(fresh);
+      paintLibs();
+      run();
+    };
+    const libIn = h("input", { type: "text", placeholder: "Add an EI .msp file: path, or Browse", spellcheck: "false", "aria-label": "Add an EI library" });
+    const addTyped = () => { const v = libIn.value.trim(); libIn.value = ""; if (v) add([v]); };
+    libIn.addEventListener("change", addTyped);
+    libIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addTyped(); } });
+    const browseBtn = ctx.browse ? h("button.icon-btn.state", { type: "button", title: "Browse (pick one or several)", "aria-label": "Browse for EI .msp libraries",
+      onclick: () => ctx.browse(st.libraries[st.libraries.length - 1] || "", (ps) => add([].concat(ps))) }, icon("folder_open")) : null;
+    let timer = null;
+    const soon = () => { clearTimeout(timer); timer = setTimeout(run, 400); };
+    const num = (key, step, min, max, ph) => {
+      const i = h("input", { type: "number", step, min, max, placeholder: ph || "", value: String(st[key]) });
+      i.addEventListener("change", () => {
+        const v = +i.value;
+        if (key === "riTol" && i.value === "") { st.riTol = ""; soon(); return; }
+        if (i.value !== "" && isFinite(v) && v >= min && (max == null || v <= max)) { st[key] = key === "riTol" ? String(v) : v; soon(); } else i.value = String(st[key]);
+      });
+      return i;
+    };
+    const field = (label, control, title) => h("div.field", { title: title || null }, h("div.box", control, h("label", label)));
+    const defTol = s.ladder === "fame" ? "3000" : s.ladder === "alkane" ? "20" : "";
+    const go = h("button.btn.filled.state", { type: "button", disabled: st.busy || null }, icon("search"), "Search");
+    const status = h("p.body-small.muted.id-status");
+    const summary = () => {
+      if (!G.searched) return st.libraries.length ? "Not searched yet with these libraries." :
+        "Add one or more EI libraries (.msp, unit or accurate mass); every compound's deconvolved spectrum is then searched, and again whenever a setting changes.";
+      const r = s.search || {}, L = r.libraries || [];
+      return `${int(G.nAnnotated)} of ${int(G.n)} compounds annotated at match ≥ ${fixed(s.min_similarity, 2)} · ` +
+        `${L.length > 2 ? `${int(L.length)} libraries` : (L.length ? L.map((d) => d.name) : s.libraries).join(" + ")}` +
+        `${L.length ? ` (${int(L.reduce((t, d) => t + (+d.n || 0), 0))} spectra)` : ""}` +
+        (s.ri_tol != null ? ` · RI window ±${fixed(s.ri_tol, 0)}` : G.hasRi ? "" : " · no retention index (no ladder in the run)") +
+        (r.search_s != null ? ` · ${fixed(r.search_s, 1)} s` : "");
+    };
+    status.textContent = summary();
+    if (st.busy) status.replaceChildren(P3.spinner(14), h("span", " Searching…"));
+    st.shown = [status, go];
+    async function run(force) {
+      clearTimeout(timer);
+      if (!ctx.alive()) return;
+      if (st.busy) { st.again = true; return; }
+      const [stEl, goEl] = st.shown;
+      if (!st.libraries.length) { stEl.textContent = summary(); return; }
+      const now = sig(st.libraries, st.min, st.riTol);
+      if (force !== true && now === st.last) return;          // nothing changed since the last search
+      st.busy = true;
+      goEl.disabled = true;
+      stEl.classList.remove("err");
+      const libs = st.libraries.slice();
+      stEl.replaceChildren(P3.spinner(14), h("span", ` Searching ${libs.length > 1 ? `${int(libs.length)} libraries` : base(libs[0])} with ${int(G.n)} deconvolved spectra…`));
+      try {
+        const block = await ctx.identify({ libraries: libs, min_score: st.min, ri_tol: st.riTol === "" ? null : +st.riTol });
+        P3.storeSet("peak3d-ei-libraries", JSON.stringify(libs));
+        st.busy = false;
+        st.last = now;
+        if (!ctx.alive()) return;
+        const again = st.again;
+        st.again = false;
+        ctx.onDone(block);
+        if (again) setTimeout(run, 0);
+      } catch (e) {
+        st.busy = false;
+        if (!ctx.alive()) return;
+        const [el, btn] = st.shown;
+        el.classList.add("err");
+        el.textContent = String(e.message || e);
+        btn.disabled = false;
+        if (st.again) { st.again = false; run(); }
+      }
+    }
+    go.addEventListener("click", () => run(true));
+    if (!G.searched && st.libraries.length && !st.autoSearched && !st.busy) { st.autoSearched = true; setTimeout(run, 0); }   // automatic on open
+    return h("section.card.elevated.id-card", h("div.card-head", h("h3.title-medium", "Identity search")),
+      h("p.card-sub.body-small", "These runs have no MS2: what is searched is the deconvolved spectrum of every compound (all its fragment ions, each at the abundance of the compound's elution profile), against EI libraries (.msp). " +
+        "Scores weigh each peak by intensity^0.6 × m/z^3 over the m/z range the runs acquired; Match compares the whole spectrum, Reverse only the library spectrum's ions (it forgives a co-eluting compound's ions). " +
+        `A hit needs ${int((s.search && s.search.min_matched) || 3)} or more ions in common. With a retention-index ladder in the runs, only library records within the window (or without an index) are candidates. ` +
+        "The best hit at the threshold becomes the compound's annotation, and every ion of the compound shows it."),
+      h("div.id-form",
+        h("div.lib-list", h("div.lib-label", "EI libraries (.msp)"), libList,
+          h("div.field.dense", h("div.box", libIn, h("label", "Add a library"), browseBtn ? h("span.trail", browseBtn) : null))),
+        field("Annotate at match ≥", num("min", "0.05", 0, 1)),
+        G.hasRi ? field("RI window (±)", num("riTol", "any", 0, null, defTol), `Library records whose retention index lies farther from the compound's are not candidates; empty: ${defTol ? "±" + defTol + " for this ladder" : "the ladder's default"}`) : null,
+        h("div.id-go", go)),
+      status);
+  }
+
+  // ---------------------------------------------------------------- the Ions tab's spectra (GC-MS)
+  // The deconvolved spectra that hold one aligned ion: the spectrum of the compound it belongs to (the one searched,
+  // with its hits; from the block, so a report shows it too) and, in the app, every file's own spectrum that holds
+  // the ion (ctx.ion: the server reads the components and searches each with the same libraries and settings),
+  // the ion's own component first, then any co-eluting component its m/z was divided with. A table lists them;
+  // the chosen one is drawn against its chosen hit. ctx: { st, track(chart), alive(), ion(gid) -> promise (app),
+  // cache (Map), openCompound(row), mz (the ion's m/z as shown) }
+  function ionColumn(G, gid, ctx) {
+    const st = ctx.st;
+    if (st.gid !== gid) { st.gid = gid; st.key = null; st.hit = 0; }
+    const L = G.link(gid);
+    const out = [];
+    const digits = G.digits;
+    const libLabel = (G.summary.libraries || []).join(", ");
+    const intro = L ? [`This ion belongs to compound #${G.a.c_id[L.row]} in ${int(L.nf)} of the ${int(G.N)} files` +
+      (L.np > L.nf ? ` (to another compound in ${int(L.np - L.nf)})` : "") + ".", " "] :
+      ["This ion is part of no compound: its component was found in fewer files than the presence rule asks, or the ion was in no component.", " "];
+    const openBtn = L && ctx.openCompound ? h("button.btn.text.state", { type: "button", title: "Show this compound in the Compounds tab",
+      onclick: () => ctx.openCompound(L.row) }, icon("science"), `Open compound #${G.a.c_id[L.row]}`) : null;
+    out.push(h("div.section-title.first", h("h3.title-small", "Deconvolved spectra"),
+      h("p.body-small.muted", ...intro, ctx.ion ? "Each file's own deconvolved spectrum that holds the ion is listed below the compound's; pick one to compare it with its library hits." :
+        "The app also lists each file's own deconvolved spectrum that holds the ion.")), openBtn ? h("div", { style: { margin: "-4px 0 6px" } }, openBtn) : null);
+    // the spectra: the compound's (block) first
+    const entries = [];
+    if (L) {
+      const k = L.row, sp = G.spectrum(k);
+      entries.push({ key: "c", where: `Compound #${G.a.c_id[k]}`, file: (G.h.ref_file || [])[k] || "", cmp: G.a.c_id[k], rt: G.rtS[k], ri: G.a.c_ri[k],
+        own: true, ref: true, mz: sp.mz, ab: sp.inten, shared: sp.shared, ionRel: relAt(sp.mz, sp.inten, ctx.mz, G.unit),
+        hits: G.hits(k).map((j) => G.hit(j)) });
+    }
+    const listBox = h("div"), plotBox = h("div"), hitsBox = h("div");
+    out.push(listBox, plotBox, hitsBox);
+    let chart = null;
+    const pick = () => entries.find((e) => e.key === st.key) || entries[0] || null;
+    function paintList(loading, err) {
+      if (!entries.length && !loading) {
+        listBox.replaceChildren(err ? banner(`Not available: ${err}`, "error") : h("p.body-medium.muted", "No deconvolved spectrum holds this ion."));
+        return;
+      }
+      const cur = pick();
+      const tb = h("tbody", entries.map((e) => {
+        const b = e.hits[0];
+        const tr = h("tr" + (e.ref ? ".gc-ref" : ""), { "aria-selected": String(e === cur), title: e.ref ? "The compound's spectrum: from its strongest file; the one the Identity search scores" : e.own ? "This file's spectrum of the component the ion was assigned to" : "A co-eluting component's spectrum that also holds this ion (its abundance was divided between them)" },
+          h("td", { title: e.file }, h("span.gc-file", e.ref ? `${e.where} (${e.file || "reference"})` : e.file)),
+          h("td.r", e.cmp >= 0 ? `#${e.cmp}` : "–"), h("td.r", fixed(e.rt, 1)), h("td.r", e.ionRel != null ? fixed(e.ionRel, 1) : "–"),
+          h("td.ident", { title: b ? `${b.name} · ${fixed(b.match, 3)}` : "" }, b ? h("span.id-name", b.name) : h("span.muted", G.searched ? "no hit" : "–")),
+          h("td.r.num", b ? fixed(b.match, 2) : "–"));
+        tr.addEventListener("click", () => { st.key = e.key; st.hit = 0; paintList(false); paintSpectrum(); });
+        return tr;
+      }));
+      listBox.replaceChildren(...[h("div.table-wrap.hits.scroll.gc-spectra", { style: { maxHeight: "230px" } }, h("table.data", h("thead", h("tr", h("th", "Spectrum"), h("th.r", "Compound"), h("th.r", "RT (s)"),
+        h("th.r", { title: "The ion's abundance in this spectrum, % of its base peak" }, "Ion %"), h("th", "Best hit"), h("th.r", "Match"))), tb)),
+        loading ? h("div.loading", { style: { padding: "10px" } }, P3.spinner(16), h("span.body-small.muted", "Reading each file's spectra…")) : null,
+        err ? banner(`Each file's spectra are not available: ${err}`, "error") : null].filter(Boolean));
+    }
+    function paintSpectrum() {
+      const e = pick();
+      if (chart) { chart.destroy(); chart = null; }
+      if (!e) { plotBox.replaceChildren(); hitsBox.replaceChildren(); return; }
+      if (st.hit >= e.hits.length) st.hit = 0;
+      const b = e.hits[st.hit] || null, lib = b && b.spectrum;
+      const unitLib = lib && unitMass(lib.mz);
+      const spec = () => ({ top: { mz: e.mz, inten: e.ab }, bottom: lib || null, prec: ctx.mz, precText: false, mzDigits: digits,
+        tol: G.unit || unitLib ? 0.5 : 0.003, ppm: G.unit || unitLib ? 0 : 10, topLabel: e.ref ? e.where : `${e.file} · component ${e.component}`,
+        bottomLabel: b ? b.name : "", score: b && lib ? fixed(b.match, 3) : "",
+        peakNote: (si, i) => (si === 0 && e.shared && e.shared[i] ? "<br>shared with a co-eluting compound" : "") });
+      const el = h("div");
+      plotBox.replaceChildren(h("p.body-small.muted", { style: { margin: "10px 0 4px" } },
+        `${e.ref ? `${e.where}'s spectrum (from ${e.file || "its strongest file"})` : `${e.file}: component ${e.component}${e.cmp >= 0 ? ` (compound #${e.cmp})` : ", in no compound"}`}, ${int(e.mz.length)} ions` +
+        (b ? (lib ? `, against ${b.name}.` : `. The library spectrum of candidate ${b.rank} is not stored (the best three are).`) : ".") + " Drag across to zoom."), el,
+        P3.plot.legend([...(e.hits.length ? [{ color: S1, label: "measured, matched" }, { color: S2, label: "library, matched" }, { color: "--viz-neutral", label: "unmatched" }] :
+          [{ color: S1, label: "measured" }]), { kind: "dash", color: "--viz-muted", label: "this ion" }]));
+      chart = ctx.track(P3.plot.mirror(el, Object.assign({ height: 250 }, spec())));
+      if (!G.searched) { hitsBox.replaceChildren(h("p.body-small.muted", "No EI library searched yet: use the Identity search above.")); return; }
+      if (!e.hits.length) { hitsBox.replaceChildren(banner(`No library spectrum matched this spectrum${G.summary.ri_tol != null ? ` within the retention-index window (±${fixed(G.summary.ri_tol, 0)})` : ""}.`)); return; }
+      const hasRi = e.hits.some((x) => isFinite(x.lri) || isFinite(x.dri));
+      const many = new Set(e.hits.map((x) => x.library)).size > 1;
+      const min = G.summary.min_similarity != null ? G.summary.min_similarity : 0.7;
+      const tb = h("tbody", e.hits.map((x, i) => {
+        const tr = h("tr" + (x.match < min ? ".below" : ""), { "aria-selected": String(i === st.hit) }, h("td.r", x.rank),
+          h("td.ident", { title: x.name }, h("span.id-name", x.name), e.ref && i === 0 && G.name[L.row] ? h("span.id-user", "annotation") : null),
+          h("td.r", fixed(x.match, 3)), h("td.r", fixed(x.reverse, 3)), h("td.r", int(x.nmatch)),
+          ...(hasRi ? [h("td.r", isFinite(x.lri) ? fixed(x.lri, 0) : "–"), h("td.r", isFinite(x.dri) ? fixed(x.dri, 0) : "–")] : []),
+          h("td", x.formula || "–"), ...(many ? [h("td.id-db", x.library)] : []));
+        tr.addEventListener("click", () => { st.hit = i; paintSpectrum(); });
+        return tr;
+      }));
+      hitsBox.replaceChildren(h("div.table-wrap.hits.scroll", h("table.data", h("thead", h("tr", ["#", "Library match", "Match", "Reverse", "Peaks", ...(hasRi ? ["Library RI", "Δ RI"] : []), "Formula", ...(many ? ["Library"] : [])]
+        .map((t) => h("th" + (["#", "Match", "Reverse", "Peaks", "Library RI", "Δ RI"].includes(t) ? ".r" : ""), t)))), tb)),
+        h("p.body-small.muted", { style: { margin: "6px 0 0" } }, `Best first (${libLabel}); grey: below ${fixed(min, 2)}. ` +
+          (e.ref ? "The best hit at the threshold is the compound's annotation." : "This file's own spectrum, searched with the same libraries and settings as the compounds.") + " Click one to compare."));
+    }
+    paintList(!!ctx.ion);
+    paintSpectrum();
+    if (ctx.ion) {
+      // after a wait the view may have moved on; an answer kept from before is drawn at once (the column is put
+      // together before it is in the page)
+      const done = (t, waited) => {
+        if (!ctx.alive() || st.gid !== gid || (waited && !listBox.isConnected)) return;
+        if (t.error) { paintList(false, t.error); return; }
+        const before = pick();
+        const libs = t.library_spectra || [];
+        for (const f of t.files || []) for (const sp of f.spectra) {
+          entries.push({ key: `${f.file}|${sp.component}`, file: f.file, component: sp.component, cmp: sp.compound_id, rt: sp.rt_s, ri: sp.ri, own: sp.own, ref: false,
+            mz: Float64Array.from(sp.mz), ab: Float32Array.from(sp.ab), shared: Uint8Array.from(sp.shared), ionRel: sp.ion_rel,
+            hits: sp.hits.map((x) => ({ rank: x.rank, match: x.match, reverse: x.reverse, nmatch: x.n_matched, name: x.name, formula: x.formula, library: x.library,
+              lri: x.library_ri == null ? NaN : x.library_ri, dri: x.delta_ri == null ? NaN : x.delta_ri,
+              spectrum: x.spec >= 0 && libs[x.spec] ? { mz: Float64Array.from(libs[x.spec].mz), inten: Float32Array.from(libs[x.spec].inten) } : null })) });
+        }
+        // the ion's own components first (by file), then the co-eluting ones
+        const head = entries.filter((e) => e.ref), rest = entries.filter((e) => !e.ref);
+        rest.sort((p, q) => (q.own - p.own) || (p.file < q.file ? -1 : p.file > q.file ? 1 : 0));
+        entries.splice(0, entries.length, ...head, ...rest);
+        paintList(false);
+        if (pick() !== before) paintSpectrum();
+      };
+      const hit = ctx.cache.get(gid);
+      if (hit) done(hit, false);
+      else ctx.ion(gid).then((t) => { ctx.cache.set(gid, t); if (ctx.cache.size > 60) ctx.cache.delete(ctx.cache.keys().next().value); done(t, true); },
+        (e) => done({ error: String(e.message || e) }, true));
+    }
+    return out;
+  }
+  // the abundance of the ion at mz in a spectrum, % of its base peak (null: not in it)
+  function relAt(mz, ab, x, unit) {
+    let top = 0, v = null;
+    const tol = unit ? 0.3 : Math.max(0.003, 10e-6 * x);
+    for (let i = 0; i < mz.length; i++) { if (ab[i] > top) top = ab[i]; if (Math.abs(mz[i] - x) <= tol) v = Math.max(v || 0, ab[i]); }
+    return v != null && top > 0 ? 100 * v / top : null;
+  }
+
+  P3.gc = { Compounds, render, table, msp, searchCard, ionColumn };
 })(window.P3 = window.P3 || {});

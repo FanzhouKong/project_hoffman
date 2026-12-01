@@ -137,3 +137,20 @@ def test_gc_needs_an_output_folder(tmp_path):
     assert r.returncode != 0 and "not a peak3d output folder" in r.stderr
     r = _run("gc", str(tmp_path), "--library", str(tmp_path / "missing.msp"))
     assert r.returncode != 0
+
+
+def test_study_map_leaves_out_a_member_named_at_another_members_time():
+    from peak3d.gc.pipeline import _study_map
+    rows = []
+    for f, shift in (("a", 0.0), ("b", 0.002), ("c", -0.002), ("d", 0.001)):
+        for ri, t in ((100.0, 1.0), (200.0, 2.0), (300.0, 3.0), (400.0, 4.0)):
+            rows.append(dict(file=f, ri=ri, rt_corr=t + shift))
+    rows.append(dict(file="c", ri=200.0, rt_corr=4.0))          # file c also names member 200 where 400 elutes
+    lad = pd.DataFrame(rows)
+    m, used = _study_map(lad)
+    assert used.tolist() == [True] * 16 + [False]
+    assert np.allclose(m.rt, [1.0005, 2.0005, 3.0005, 4.0005], atol=1e-3) and np.allclose(m.ri, [100, 200, 300, 400])
+    one = pd.DataFrame(dict(file="a", ri=[100.0, 200.0, 300.0], rt_corr=[1.0, 2.0, 3.0]))
+    m, used = _study_map(one)                                     # one file: nothing to compare with
+    assert used.all() and np.allclose(m.rt, [1.0, 2.0, 3.0])
+    assert _study_map(one.iloc[:0])[0] is None

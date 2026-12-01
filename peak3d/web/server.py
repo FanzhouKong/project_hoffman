@@ -392,6 +392,7 @@ class App:
         self._subsets: dict[str, tuple] = {}                 # per output and left-out files: the report's bundle
         self._gc: dict[str, tuple] = {}                      # per output: the GC compounds block
         self._refresh: dict[str, threading.Timer] = {}      # report refreshes waiting for a burst of annotations to end
+        self._gc_refresh: dict[str, threading.Thread] = {}  # report rewrites with a new GC block, after a GC search
         self.addon_jobs: dict[str, dict] = {}                # add-on installs: name -> {state, log, error}
         self.lock = threading.Lock()
 
@@ -425,12 +426,29 @@ class App:
             except OSError:
                 pass                              # a read-only results folder: the GUI still shows the choices
 
+    def refresh_gc_later(self, output: Path, blob: bytes) -> None:
+        """put a new GC compounds block into report.html in the background (a 10-MB report takes seconds to
+        rewrite; the view does not wait for it)"""
+        def work():
+            with self.folder_lock(output):
+                try:
+                    report.refresh_gc(output, blob)
+                except OSError:
+                    pass                          # a read-only results folder
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        with self.lock:
+            self._gc_refresh[str(output)] = t
+
     def flush(self) -> None:
         """every refresh still waiting (on shutdown)"""
         with self.lock:
             pending = list(self._refresh)
+            gc_writes = list(self._gc_refresh.values())
         for out in pending:
             self.refresh_now(Path(out), pending_only=True)
+        for t in gc_writes:
+            t.join(timeout=120)
 
     def resolve(self, p: str | None) -> Path:
         base = self.root or Path.home()
@@ -739,6 +757,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._eic(body)
             if url.path == "/api/results/gc/trace":
                 return self._gc_trace(body)
+            if url.path == "/api/results/gc/identify":
+                return self._gc_identify(body)
+            if url.path == "/api/results/gc/ion":
+                return self._gc_ion(body)
             m = re.fullmatch(r"/api/runs/(\w+)/cancel", url.path)
             if m and m.group(1) in self.app.runs:
                 self.app.runs[m.group(1)].cancel()
@@ -1034,6 +1056,56 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(gcview.trace(out, out / ".cache", k, body.get("file")))
         except KeyError as e:
             return self._error(404, str(e.args[0]) if e.args else "not found")
+
+    def _gc_identify(self, body):
+        """EI library search of a GC-MS output's deconvolved compound spectra (gc.search.search_output): {"path",
+        "libraries": [.msp paths], "min_score"?, "ri_tol"? (null: the ladder's default), "ri_type"?}. Rewrites the
+        annotation part of gc/, refreshes report.html, and answers with the search summary"""
+        from ..gc.search import search_output
+        out = self._output({"path": [body.get("path") or ""]})
+        if not gcview.has_gc(out):
+            return self._error(404, f"no GC results in {out}")
+        given = body.get("libraries")
+        if not (isinstance(given, list) and all(isinstance(x, str) for x in given)):
+            return self._error(400, "libraries must be a list of .msp files")
+        libs = [self.app.resolve(x) for x in given]
+        for lib in libs:
+            if lib.suffix.lower() != ".msp" or not lib.is_file():
+                return self._error(400, f"not an EI spectral library (.msp): {lib}")
+        try:
+            min_score = float(body.get("min_score", 0.7))
+            ri_tol = body.get("ri_tol")
+            ri_tol = None if ri_tol in (None, "") else float(ri_tol)
+        except (TypeError, ValueError):
+            return self._error(400, "the minimum score and the retention-index window must be numbers")
+        if not (0 <= min_score <= 1) or (ri_tol is not None and not ri_tol > 0):
+            return self._error(400, "the minimum score must lie within [0, 1] and the window be > 0")
+        ri_type = body.get("ri_type") or None
+        if ri_type not in (None, "semi", "std", "polar"):
+            return self._error(400, f"unknown retention index type {ri_type!r}")
+        lock = self.app.folder_lock(out)
+        if not lock.acquire(timeout=120):          # the report rewrite of the last search may still hold it
+            return self._error(409, "a search is already running for these results")
+        try:
+            done = search_output(out, libs, min_score, ri_tol, ri_type)
+            blob = self.app.gc_blob(out)           # built once: the view fetches it next, the report gets it too
+        finally:
+            lock.release()
+        self.app.refresh_gc_later(out, blob)
+        self._json(done)
+
+    def _gc_ion(self, body):
+        """the deconvolved spectra that hold one aligned ion of a GC-MS output, file by file, each with its library
+        hits (gc.search.ion_spectra): {"path", "group_id"}"""
+        from ..gc.search import ion_spectra
+        out = self._output({"path": [body.get("path") or ""]})
+        if not gcview.has_gc(out):
+            return self._error(404, f"no GC results in {out}")
+        try:
+            g = int(body.get("group_id"))
+        except (TypeError, ValueError):
+            return self._error(400, "group_id must be a number")
+        return self._json(ion_spectra(out, g))
 
     def _identify(self, body):
         """identity search of this output's MS2 spectra against one or more .msp / .pkl libraries ("libraries": their

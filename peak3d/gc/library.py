@@ -15,8 +15,13 @@ Scores, on peak weights intensity^0.6 x m/z^3 (Stein & Scott 1994), over the m/z
   match    cosine of the two weighted spectra (identity search: every peak of both counts)
   reverse  the same with the measured peaks that have no library partner left out (a spectrum that still holds a
            co-eluting compound's ions keeps its score)
-Hits are ranked by match. With a retention index on both sides a record outside +/- ri_tol is not a candidate;
-records without an index stay candidates (many library entries have none)."""
+Hits are ranked by match. A hit needs at least min_matched peaks in common (a cosine over one or two ions says
+little). With a retention index on both sides a record outside +/- ri_tol is not a candidate; records without an
+index stay candidates (many library entries have none; an index of 0 or below, as MS-DIAL exports write -1, is none).
+
+Compared by nominal mass, the peaks of one nominal mass add up on both sides (a library record may list two peaks
+that fall on one integer, e.g. a doubly charged fragment at n + 0.5). The search runs over an inverted index of the
+library (per nominal mass, the records that hold it): a query visits only the records it shares an ion with."""
 from __future__ import annotations
 
 import hashlib
@@ -26,9 +31,9 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from numba import njit, prange
+from numba import get_num_threads, njit, prange
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2          # 2: an index <= 0 is no index
 NOMINAL_SHARE = 0.98       # a library with this share of its peaks within 0.02 of an integer holds unit masses
 LOW, HIGH = 0.3, 0.7       # nominal mass n holds n - LOW <= m < n + HIGH
 HIT_COLUMNS = ["query", "rank", "match", "reverse", "n_matched", "name", "formula", "inchikey", "library_ri",
@@ -115,9 +120,11 @@ def read_msp(path, ri_type: str = "semi") -> EiLibrary:
         if m:
             o = np.argsort(m, kind="stable")
             ri = rec.get("ri", float("nan"))
-            if not np.isfinite(ri) and rec.get("comment"):
+            if not ri > 0 and rec.get("comment"):
                 hit = _COMMENT_RI.search(rec["comment"])
                 ri = float(hit.group(1)) if hit else float("nan")
+            if not ri > 0:                                 # MS-DIAL writes -1 for "no index"
+                ri = float("nan")
             names.append(rec.get("name", ""))
             formulas.append(rec.get("formula", ""))
             keys.append(rec.get("inchikey", ""))
@@ -158,7 +165,7 @@ def read_msp(path, ri_type: str = "semi") -> EiLibrary:
                 rec[key] = v
             elif key in ("comment", "comments") and "comment" not in rec:
                 rec["comment"] = v
-            elif key in _RI_KEYS and not np.isfinite(rec.get("ri", float("nan"))):
+            elif key in _RI_KEYS and not rec.get("ri", float("nan")) > 0:
                 rec["ri"] = _ri_value(key, v, ri_type)
             elif key in ("mw", "exactmass", "molecularweight") and "mw" not in rec:
                 m = _NUM.search(v)
@@ -234,54 +241,96 @@ def _insert(top_s, top_i, top_r, top_n, s, i, r, n):
     top_s[k] = s; top_i[k] = i; top_r[k] = r; top_n[k] = n
 
 
+@njit(cache=True)
+def _first_at_least(arr, a, b, x):
+    """first position in arr[a:b] (ascending) whose value is >= x, as an index into arr"""
+    while a < b:
+        m = (a + b) >> 1
+        if arr[m] < x:
+            a = m + 1
+        else:
+            b = m
+    return a
+
+
 @njit(cache=True, parallel=True)
-def _search_nominal(q_dense, q_lo, q_hi, l_off, l_bin, l_w, lo, hi, no_ri0, n_lib, top_k):
-    """q_dense: (queries, bins) peak weights on nominal masses; library CSR of nominal masses and weights, sorted
-    by retention index with the index-less records from no_ri0 on. Query q is scored against records
-    lo[q]..hi[q]-1 and no_ri0..n_lib-1, on the bins q_lo[q]..q_hi[q]."""
-    nq = q_dense.shape[0]
-    nb = q_dense.shape[1]
+def _search_nominal(q_off, q_bin, q_w, q_lo, q_hi, r_off, r_bin, r_cw, ln_fixed, p_off, p_rec, p_w, lo, hi, no_ri0, n_lib,
+                    top_k, min_matched, n_chunks):
+    """Queries: CSR of nominal masses (ascending, one entry per mass) and peak weights. Library records (sorted by
+    retention index, the index-less ones from no_ri0 on): CSR r_off / r_bin (ascending, one per mass) with r_cw the
+    running sum of the squared weights (r_cw[p] = sum over the entries before p); the inverted index p_off (per
+    nominal mass) / p_rec (records, ascending) / p_w. Query q is scored against records lo[q]..hi[q]-1 and
+    max(no_ri0, hi[q])..n_lib-1, on the masses q_lo[q]..q_hi[q]. ln_fixed: every record's squared norm over that
+    range when all queries share it (else empty: computed per query from r_cw)."""
+    nq = len(q_off) - 1
+    nb = len(p_off) - 1
     S = np.full((nq, top_k), -1.0)
     I = np.full((nq, top_k), -1, np.int64)
     R = np.zeros((nq, top_k))
     N = np.zeros((nq, top_k), np.int64)
-    for q in prange(nq):
-        qd = q_dense[q]
-        qn = 0.0
-        for b in range(q_lo[q], min(q_hi[q] + 1, nb)):
-            qn += qd[b] * qd[b]
-        if qn <= 0:
-            continue
-        for part in range(2):
-            a0 = lo[q] if part == 0 else max(no_ri0, hi[q])
-            a1 = hi[q] if part == 0 else n_lib
-            for l in range(a0, a1):
-                num = 0.0
-                ln = 0.0
-                qm = 0.0
-                nm = 0
-                for p in range(l_off[l], l_off[l + 1]):
-                    b = l_bin[p]
-                    if b < q_lo[q] or b > q_hi[q]:
-                        continue
-                    w = l_w[p]
-                    ln += w * w
-                    if b < nb and qd[b] > 0:
-                        num += w * qd[b]
-                        qm += qd[b] * qd[b]
-                        nm += 1
-                if nm == 0 or ln <= 0:
+    step = (nq + n_chunks - 1) // n_chunks
+    # one row of accumulators per chunk, made before the parallel loop: numba hoists an allocation inside a prange
+    # body out of it, which would make the threads share one
+    NUM = np.zeros((n_chunks, n_lib))
+    QM = np.zeros((n_chunks, n_lib))
+    NM = np.zeros((n_chunks, n_lib), np.int32)
+    TOUCHED = np.empty((n_chunks, n_lib), np.int64)
+    for ch in prange(n_chunks):
+        num = NUM[ch]
+        qm = QM[ch]
+        nm = NM[ch]
+        touched = TOUCHED[ch]
+        for q in range(ch * step, min(nq, (ch + 1) * step)):
+            qn = 0.0
+            nt = 0
+            for p in range(q_off[q], q_off[q + 1]):
+                b = q_bin[p]
+                if b < q_lo[q] or b > q_hi[q]:
                     continue
-                s = min(num / np.sqrt(qn * ln), 1.0)
-                r = min(num / np.sqrt(qm * ln), 1.0)
-                _insert(S[q], I[q], R[q], N[q], s, l, r, nm)
+                w = q_w[p]
+                qn += w * w
+                if b >= nb:                              # no record holds this mass
+                    continue
+                a0, a1 = p_off[b], p_off[b + 1]
+                for part in range(2):
+                    r0 = lo[q] if part == 0 else max(no_ri0, hi[q])
+                    r1 = hi[q] if part == 0 else n_lib
+                    if r1 <= r0:
+                        continue
+                    k = _first_at_least(p_rec, a0, a1, r0)
+                    while k < a1 and p_rec[k] < r1:
+                        l = p_rec[k]
+                        if nm[l] == 0:
+                            touched[nt] = l
+                            nt += 1
+                        num[l] += w * p_w[k]
+                        qm[l] += w * w
+                        nm[l] += 1
+                        k += 1
+            for t in range(nt):
+                l = touched[t]
+                if qn > 0 and nm[l] >= min_matched:
+                    # the record's squared norm over the masses the run acquired
+                    if len(ln_fixed):
+                        ln = ln_fixed[l]
+                    else:
+                        c0 = _first_at_least(r_bin, r_off[l], r_off[l + 1], q_lo[q])
+                        c1 = _first_at_least(r_bin, c0, r_off[l + 1], q_hi[q] + 1)
+                        ln = r_cw[c1] - r_cw[c0]
+                    if ln > 0:
+                        s = min(num[l] / np.sqrt(qn * ln), 1.0)
+                        r = min(num[l] / np.sqrt(qm[l] * ln), 1.0)
+                        _insert(S[q], I[q], R[q], N[q], s, l, r, nm[l])
+                num[l] = 0.0
+                qm[l] = 0.0
+                nm[l] = 0
     return S, I, R, N
 
 
 @njit(cache=True, parallel=True)
-def _search_exact(q_off, q_mz, q_w, q_lo, q_hi, l_off, l_mz, l_w, lo, hi, no_ri0, n_lib, top_k, tol, ppm):
-    """as _search_nominal for an accurate-mass library: peaks pair up within max(tol, ppm x m/z), each once, in
-    ascending m/z; q_lo, q_hi are m/z limits"""
+def _search_exact(q_off, q_mz, q_w, q_lo, q_hi, l_off, l_mz, l_w, lo, hi, no_ri0, n_lib, top_k, tol, ppm, min_matched):
+    """an accurate-mass library, record by record: peaks pair up within max(tol, ppm x m/z), each once, in ascending
+    m/z; q_lo, q_hi are m/z limits"""
     nq = len(q_off) - 1
     S = np.full((nq, top_k), -1.0)
     I = np.full((nq, top_k), -1, np.int64)
@@ -317,7 +366,7 @@ def _search_exact(q_off, q_mz, q_w, q_lo, q_hi, l_off, l_mz, l_w, lo, hi, no_ri0
                         qm += q_w[a] * q_w[a]
                         nm += 1
                         a += 1
-                if nm == 0 or ln <= 0:
+                if nm < max(1, min_matched) or ln <= 0:
                     continue
                 s = min(num / np.sqrt(qn * ln), 1.0)
                 r = min(num / np.sqrt(qm * ln), 1.0)
@@ -340,12 +389,14 @@ class SearchParams:
     min_rel: float = 0.005             # measured peaks below this fraction of the base peak are left out
     top_k: int = 10
     min_match: float = 0.3             # hits below it are not listed
+    min_matched: int = 3               # peaks a hit must share with the measured spectrum
     unit_mass: bool = False            # the measured spectra hold nominal masses: every library is compared by nominal mass
 
 
 @dataclass
 class Prepared:
-    """a library sorted by retention index, with its peak weights"""
+    """a library sorted by retention index, with its peak weights; compared by nominal mass, also its records as
+    nominal masses (peaks of one mass added up) and the inverted index of them"""
     lib: EiLibrary
     order: np.ndarray
     ri: np.ndarray
@@ -354,6 +405,28 @@ class Prepared:
     mz: np.ndarray
     w: np.ndarray
     key: tuple = field(default_factory=tuple)
+    nominal: bool = False
+    r_off: np.ndarray | None = None
+    r_bin: np.ndarray | None = None
+    r_cw: np.ndarray | None = None
+    p_off: np.ndarray | None = None
+    p_rec: np.ndarray | None = None
+    p_w: np.ndarray | None = None
+
+
+def _nominal_records(off, mz, inten):
+    """records (CSR) as nominal masses, the peaks of one mass added up: (off, bin, summed intensity)"""
+    n = len(off) - 1
+    rec = np.repeat(np.arange(n, dtype=np.int64), np.diff(off))
+    b = nominal_mass(mz)
+    key = rec * (int(b.max()) + 2 if len(b) else 1) + b
+    u, inv = np.unique(key, return_inverse=True)
+    it = np.zeros(len(u))
+    np.add.at(it, inv, np.asarray(inten, np.float64))
+    width = int(b.max()) + 2 if len(b) else 1
+    u_rec, u_bin = u // width, u % width
+    r_off = np.searchsorted(u_rec, np.arange(n + 1)).astype(np.int64)
+    return r_off, u_bin.astype(np.int64), it
 
 
 def prepare(lib: EiLibrary, P: SearchParams) -> Prepared:
@@ -362,10 +435,25 @@ def prepare(lib: EiLibrary, P: SearchParams) -> Prepared:
     no_ri0 = int(np.isfinite(ri).sum())
     lens = np.diff(lib.off)[order]
     off = np.concatenate([[0], np.cumsum(lens)]).astype(np.int64)
-    take = np.concatenate([np.arange(lib.off[i], lib.off[i + 1]) for i in order]) if len(order) else np.zeros(0, np.int64)
+    starts = lib.off[:-1][order]
+    take = (np.repeat(starts - off[:-1], lens) + np.arange(int(off[-1]))).astype(np.int64)
     mz = lib.mz[take]
-    w = _weights(nominal_mass(mz) if lib.nominal or P.unit_mass else mz, lib.inten[take], P.intensity_power, P.mass_power)
-    return Prepared(lib, order, ri, no_ri0, off, mz, w, (P.intensity_power, P.mass_power, P.unit_mass))
+    nominal = bool(lib.nominal or P.unit_mass)
+    out = Prepared(lib, order, ri, no_ri0, off, mz, np.zeros(0), (P.intensity_power, P.mass_power, P.unit_mass), nominal)
+    if not nominal:
+        out.w = _weights(mz, lib.inten[take], P.intensity_power, P.mass_power)
+        return out
+    r_off, r_bin, it = _nominal_records(off, mz, lib.inten[take])
+    w = _weights(r_bin, it, P.intensity_power, P.mass_power)
+    out.r_off, out.r_bin, out.w = r_off, r_bin, w
+    out.r_cw = np.concatenate([[0.0], np.cumsum(w * w)])
+    # inverted index: per nominal mass, its records in ascending (retention index) order
+    rec = np.repeat(np.arange(len(lib), dtype=np.int64), np.diff(r_off))
+    o = np.lexsort((rec, r_bin))
+    nb = int(r_bin.max()) + 2 if len(r_bin) else 1
+    out.p_off = np.searchsorted(r_bin[o], np.arange(nb + 1)).astype(np.int64)
+    out.p_rec, out.p_w = rec[o], w[o]
+    return out
 
 
 def search(q_off, q_mz, q_int, lib: EiLibrary | Prepared, q_ri=None, P: SearchParams | None = None,
@@ -394,9 +482,10 @@ def search(q_off, q_mz, q_int, lib: EiLibrary | Prepared, q_ri=None, P: SearchPa
     off = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
     m, i = np.asarray(q_mz, np.float64)[keep], np.asarray(q_int, np.float64)[keep]
     # candidate range on the index axis
+    # (a query without an index, or a search without a window, has every record as a candidate: lo 0, hi all)
     n_ri = prep.no_ri0
     lo = np.zeros(nq, np.int64)
-    hi = np.full(nq, n_ri, np.int64)
+    hi = np.full(nq, len(L), np.int64)
     no_ri0 = n_ri
     if np.isfinite(P.ri_tol):
         has = np.isfinite(q_ri)
@@ -404,17 +493,28 @@ def search(q_off, q_mz, q_int, lib: EiLibrary | Prepared, q_ri=None, P: SearchPa
         hi[has] = np.searchsorted(prep.ri[:n_ri], q_ri[has] + P.ri_tol, side="right")
         if not P.keep_no_ri:
             no_ri0 = len(L)
-    if L.nominal or P.unit_mass:
-        nb = int(max(nominal_mass(m).max() if len(m) else 0, nominal_mass(prep.mz).max() if len(prep.mz) else 0)) + 2
-        dense = np.zeros((nq, nb))
-        row = np.repeat(np.arange(nq), counts)
-        np.add.at(dense, (row, nominal_mass(m)), i)                 # peaks of one nominal mass add up
-        dense = dense ** P.intensity_power * (np.arange(nb) / 100.0) ** P.mass_power
-        S, I, R, N = _search_nominal(dense, nominal_mass(lo_m + LOW + 1e-9).astype(np.int64), nominal_mass(hi_m).astype(np.int64),
-                                     prep.off, nominal_mass(prep.mz), prep.w, lo, hi, no_ri0, len(L), P.top_k)
+    if prep.nominal:
+        row = np.repeat(np.arange(nq, dtype=np.int64), counts)
+        qb = nominal_mass(m)
+        width = int(qb.max()) + 2 if len(qb) else 1
+        u, inv = np.unique(row * width + qb, return_inverse=True)        # peaks of one nominal mass add up
+        qi = np.zeros(len(u))
+        np.add.at(qi, inv, i)
+        u_row, u_bin = u // width, u % width
+        u_off = np.searchsorted(u_row, np.arange(nq + 1)).astype(np.int64)
+        b_lo, b_hi = nominal_mass(lo_m + LOW + 1e-9).astype(np.int64), nominal_mass(hi_m).astype(np.int64)
+        ln_fixed = np.zeros(0)
+        if mz_range is not None:              # one range for all: each record's norm over it, once
+            w2 = np.where((prep.r_bin >= b_lo[0]) & (prep.r_bin <= b_hi[0]), prep.w * prep.w, 0.0)
+            cw = np.concatenate([[0.0], np.cumsum(w2)])
+            ln_fixed = cw[prep.r_off[1:]] - cw[prep.r_off[:-1]]
+        S, I, R, N = _search_nominal(u_off, u_bin.astype(np.int64), _weights(u_bin, qi, P.intensity_power, P.mass_power),
+                                     b_lo, b_hi, prep.r_off, prep.r_bin, prep.r_cw, ln_fixed, prep.p_off, prep.p_rec,
+                                     prep.p_w, lo, hi, no_ri0, len(L), P.top_k, int(P.min_matched),
+                                     max(1, min(nq, 2 * get_num_threads())))
     else:
         S, I, R, N = _search_exact(off, m, _weights(m, i, P.intensity_power, P.mass_power), lo_m, hi_m, prep.off, prep.mz,
-                                   prep.w, lo, hi, no_ri0, len(L), P.top_k, P.fragment_tol, P.fragment_ppm)
+                                   prep.w, lo, hi, no_ri0, len(L), P.top_k, P.fragment_tol, P.fragment_ppm, int(P.min_matched))
     rows = []
     for q in range(nq):
         for k in range(P.top_k):

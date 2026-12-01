@@ -694,3 +694,7 @@ table.data.gc-table th, table.data.gc-table td { padding: 0 9px; }
 table.data.gc-table td.gc-q { font-weight: 600; }
 table.data.gc-table td.ident .id-name { max-width: 150px; }
 .gc-ions { margin-top: 14px; }
+/* GC-MS: the deconvolved spectra that hold an ion (Ions tab) */
+.gc-spectra td .gc-file { display: inline-block; max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.gc-spectra tr.gc-ref td { font-weight: 600; }
+.gc-spectra td.ident .id-name { max-width: 150px; }
