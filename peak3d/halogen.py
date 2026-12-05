@@ -14,8 +14,11 @@ from M+1, and nitrogen, oxygen and hydrogen are then chosen so that the ion's mo
 m/z times the charge (hydrogen is isotopically almost silent, so this does not move the pattern).
 
 ``extract_pattern`` reads the pattern of a feature out of a point cloud: the apex scan on the feature's own trace,
-the intensity in a window at each M+k over the top half of the peak, and whether each window co-elutes with M.
-``test_groups`` does the same for many features of one file at once (the pipeline's possible_halogen column).
+the intensity in a window at each M+k over the top half of the peak, and whether each window co-elutes with M. Scans
+at the top of the peak where M's centroid is missing or far too low for its own M+1 and M+2 (a saturated M pushed out
+of its window) are left out first (``_m_dropouts``). ``test_groups`` does the same for many features of one file at
+once (the pipeline's possible_halogen column); the pipeline reads each feature in its VOTE_FILES strongest files and
+calls a halogen when the strongest file does, or when most of those strongest files do (``vote``).
 """
 from __future__ import annotations
 
@@ -63,6 +66,10 @@ STRONG, POSSIBLE = 9.0, 4.0
 SHIFT_LO, SHIFT_HI = 0.9979, 1.00336   # Da per offset unit: 34S / 2 (the lightest M+2 defect) to 13C; outside = another ion
 FIT_MAX = 4.0         # mean chi-square per fitted term above which even the best hypothesis explains the pattern poorly
 SPACING_MAX = 8.0     # sigma; a halogen call needs its own M+2 to sit where its 37Cl / 81Br would put it
+DROP_FRAC = 0.5       # an M dropout: M's window holds less than this share of what both M+1 and M+2 imply ...
+SAT_TOP = 0.1         # ... and that implied M lies in the file's top intensity decade (above 0.1 x its strongest
+                      # centroid), where detectors saturate (estimate.fit_saturation measures the same decade)
+VOTE_FILES, VOTE_MIN = 5, 3   # the strongest files that vote, and how many of them must show a readable pattern
 
 
 @njit(cache=True)
@@ -317,11 +324,86 @@ def _windows(mz, z, ppm, k_lo, k_hi):
     return ks, centre - half, centre + half
 
 
-def _summarise(I, M, j0):
-    """(rel, shift, r, usable, apex, lo, hi, inten, mzk) of window sums over the scans, or None without M"""
-    trace = I[:, j0]
-    if trace.max() <= 0:
-        return None
+@njit(cache=True)
+def _m_dropouts(I, j0, floor=np.inf):
+    """scans at the top of the peak where M's window holds less than DROP_FRAC of what its own M+1 and M+2 say it
+    should (each window's median ratio to M over the scans that hold M): a saturated M centroid pushed tens of ppm out
+    of its window, or clipped, while its isotopes are still read. Only where that implied M reaches floor (the file's
+    top intensity decade, SAT_TOP; a weak feature's M missing from a scan is noise, not saturation) and half the M
+    apex, in runs that touch a scan holding M at half its apex or more (the top of the peak), and only where both
+    isotopes agree, so an ion in one isotope window alone never removes a scan. A bool mask."""
+    n, K = I.shape
+    drop = np.zeros(n, np.bool_)
+    if n < 2 or j0 + 2 >= K or not np.isfinite(floor):
+        return drop
+    m = I[:, j0]
+    top = 0.0
+    n_has = 0
+    for s in range(n):
+        if m[s] > 0:
+            n_has += 1
+        if m[s] > top:
+            top = m[s]
+    if n_has == 0:
+        return drop
+    imp = np.full(n, np.inf)
+    buf = np.empty(n)
+    for j in (j0 + 1, j0 + 2):
+        c = 0
+        for s in range(n):
+            if m[s] > 0 and I[s, j] > 0:
+                buf[c] = I[s, j] / m[s]
+                c += 1
+        if c == 0:
+            return drop
+        ratio = np.median(buf[:c])
+        if not ratio > 0:
+            return drop
+        for s in range(n):
+            v = I[s, j] / ratio
+            if v < imp[s]:
+                imp[s] = v
+    lim = max(0.5 * top, floor)
+    cand = np.zeros(n, np.bool_)
+    found = False
+    for s in range(n):
+        if m[s] < DROP_FRAC * imp[s] and imp[s] >= lim:
+            cand[s] = True
+            found = True
+    if not found:
+        return drop
+    i = 0
+    while i < n:                    # keep the runs of candidates that touch a scan with M at half its apex or more
+        if not cand[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and cand[j + 1]:
+            j += 1
+        if (i > 0 and m[i - 1] >= 0.5 * top) or (j + 1 < n and m[j + 1] >= 0.5 * top):
+            drop[i:j + 1] = True
+        i = j + 1
+    return drop
+
+
+def sat_floor(cloud: Cloud) -> float:
+    """the bottom of the file's top intensity decade (SAT_TOP x its strongest centroid): an M dropout needs an implied M
+    above it"""
+    return float(cloud.inten.max()) * SAT_TOP if len(cloud.inten) else np.inf
+
+
+def _compress(I, M, j0, floor):
+    """the window sums without the scans where M dropped out (_m_dropouts): (I, M, scan offsets kept, n dropped)"""
+    drop = _m_dropouts(I, j0, floor)
+    n_drop = int(drop.sum())
+    pos = np.flatnonzero(~drop)
+    if n_drop:
+        I, M = I[pos], M[pos]
+    return I, M, pos, n_drop
+
+
+def _top_half(trace):
+    """(apex, lo, hi): the apex of a trace and the ends of the run of scans around it at half its height or more"""
     n = len(trace)
     apex = int(np.argmax(trace))
     lo = apex
@@ -330,6 +412,18 @@ def _summarise(I, M, j0):
     hi = apex
     while hi < n - 1 and trace[hi + 1] >= 0.5 * trace[apex]:
         hi += 1
+    return apex, lo, hi
+
+
+def _summarise(I, M, j0, floor=np.inf):
+    """(rel, shift, r, usable, apex, lo, hi, inten, mzk, n_top, n_drop) of window sums over the scans, or None without
+    M: apex, lo, hi are scan offsets (the apex and the ends of the top half), n_top the scans summed. Scans where M
+    dropped out (_m_dropouts with this floor, n_drop of them) are left out of the sums and the correlations."""
+    I, M, pos, n_drop = _compress(I, M, j0, floor)
+    trace = I[:, j0]
+    if trace.max() <= 0:
+        return None
+    apex, lo, hi = _top_half(trace)
     top = slice(lo, hi + 1)
     inten = I[top].sum(axis=0)
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -339,7 +433,21 @@ def _summarise(I, M, j0):
     usable = np.isfinite(rel) & (np.isnan(r) | (r >= R_MIN) | (rel < 0.02))
     with np.errstate(invalid="ignore"):
         shift = (mzk - mzk[j0])
-    return rel, shift, r, usable, apex, lo, hi, inten, mzk
+    return rel, shift, r, usable, int(pos[apex]), int(pos[lo]), int(pos[hi]), inten, mzk, hi - lo + 1, n_drop
+
+
+def _can_call(I, M, j0, floor):
+    """whether this pattern can be called a halogen at all - M+2 usable and at least MIN_M2 of M - computed exactly
+    as _summarise computes them, without the other windows' correlations; None without M"""
+    I, M, pos, n_drop = _compress(I, M, j0, floor)
+    trace = I[:, j0]
+    if trace.max() <= 0:
+        return None
+    apex, lo, hi = _top_half(trace)
+    inten = I[lo:hi + 1].sum(axis=0)
+    rel2 = inten[j0 + 2] / inten[j0]
+    r2 = _corr(I[:, j0 + 2], trace)
+    return bool(np.isfinite(rel2) and (np.isnan(r2) or r2 >= R_MIN or rel2 < 0.02) and rel2 >= MIN_M2)
 
 
 def extract_pattern(cloud: Cloud, mz: float, z: int, s0: int, s1: int, ppm: float, k_lo: int = -2, k_hi: int = 5,
@@ -355,10 +463,10 @@ def extract_pattern(cloud: Cloud, mz: float, z: int, s0: int, s1: int, ppm: floa
     ks, lo_e, hi_e = _windows(mz, z, ppm, k_lo, k_hi)
     I, M = _window_sums(cloud.off, cloud.mz, cloud.inten, s0, s1, lo_e, hi_e)
     j0 = int(np.where(ks == 0)[0][0])
-    got = _summarise(I, M, j0)
+    got = _summarise(I, M, j0, sat_floor(cloud))
     if got is None:
         return None
-    rel, shift, r, usable, apex, lo, hi, inten, mzk = got
+    rel, shift, r, usable, apex, lo, hi, inten, mzk, n_top, n_drop = got
     shift = shift * z
     sa = s0 + apex
     m = cloud.mz[cloud.off[sa]:cloud.off[sa + 1]]
@@ -369,7 +477,8 @@ def extract_pattern(cloud: Cloud, mz: float, z: int, s0: int, s1: int, ppm: floa
             "mz": [None if not np.isfinite(x) else float(x) for x in mzk],
             "shift": [None if not np.isfinite(x) else float(x) for x in shift],
             "r": [None if not np.isfinite(x) else float(x) for x in r], "usable": usable.tolist(),
-            "apex_scan": sa, "top_scans": [s0 + lo, s0 + hi], "n_scans": s1 - s0, "noise": noise,
+            "apex_scan": sa, "top_scans": [s0 + lo, s0 + hi], "n_top": n_top, "m_dropouts": n_drop,
+            "n_scans": s1 - s0, "noise": noise,
             "apex_mz": m[a:b].astype(float).tolist(), "apex_inten": v[a:b].astype(float).tolist()}
 
 
@@ -381,9 +490,14 @@ def test_feature(cloud: Cloud, mz: float, z: int, s0: int, s1: int, ppm: float) 
     j0 = pat["k"].index(0)
     rel = np.array([np.nan if v is None else v for v in pat["rel"][j0:]])
     shift = np.array([np.nan if v is None else v for v in pat["shift"][j0:]])
-    noise_rel = pat["noise"] / max(pat["inten"][j0] / max(pat["top_scans"][1] - pat["top_scans"][0] + 1, 1), 1e-12)
+    noise_rel = pat["noise"] / max(pat["inten"][j0] / max(pat["n_top"], 1), 1e-12)
     res = halogen_test(rel, shift, mz, z, ppm, noise_rel=min(noise_rel, 1.0), usable=pat["usable"][j0:],
                        polarity=cloud.polarity)
+    if pat["m_dropouts"]:
+        n = pat["m_dropouts"]
+        res["flags"].append(f"M is missing or far too low in {n} scan{'s' if n > 1 else ''} at the top of the peak, where "
+                            f"its M+1 and M+2 are strongest (a saturated M centroid pushed out of its window); "
+                            f"{'those scans are' if n > 1 else 'that scan is'} left out")
     below = [(k, v) for k, v in zip(pat["k"], pat["rel"]) if k < 0 and v is not None and v >= 0.5]
     for k, v in below:
         res["flags"].append(f"a co-eluting peak {-k} mass unit{'s' if k < -1 else ''} below at {v:.2f}x M: this may "
@@ -392,10 +506,12 @@ def test_feature(cloud: Cloud, mz: float, z: int, s0: int, s1: int, ppm: float) 
     return pat
 
 
-def test_groups(cloud: Cloud, corr, mz, rt, rt_lo, rt_hi, z, ppm: float, noise=0.0):
+def test_groups(cloud: Cloud, corr, mz, rt, rt_lo, rt_hi, z, ppm: float, noise=0.0, full=None):
     """the halogen verdict of many features in one file: for each, the scans between its aligned bounds (corr: the
     file's corrected scan times, same length as cloud.rt; at least 3 scans around rt), the pattern of M..M+5 and the
-    test. Returns (verdict codes into VERDICTS, best hypothesis names) aligned with the inputs."""
+    test. full: per feature, False where only the verdict is needed (a vote): a pattern whose M+2 is unusable or below
+    MIN_M2 cannot be called a halogen, so it is "no" without the fit and without a best hypothesis. Returns (verdict
+    codes into VERDICTS, best hypothesis names) aligned with the inputs."""
     n = len(mz)
     code = np.zeros(n, np.uint8)
     best = np.array([""] * n, dtype=object)
@@ -403,6 +519,7 @@ def test_groups(cloud: Cloud, corr, mz, rt, rt_lo, rt_hi, z, ppm: float, noise=0
         return code, best
     corr = np.asarray(corr, np.float64)
     noise = np.broadcast_to(np.asarray(noise, np.float64), (n,))      # the noise floor per feature, or one for all
+    full = np.ones(n, bool) if full is None else np.broadcast_to(np.asarray(full, bool), (n,))
     S = cloud.n_scans
     s0 = np.searchsorted(corr, rt_lo)
     s1 = np.searchsorted(corr, rt_hi, side="right")
@@ -410,19 +527,36 @@ def test_groups(cloud: Cloud, corr, mz, rt, rt_lo, rt_hi, z, ppm: float, noise=0
     s0 = np.clip(np.minimum(s0, c - 1), 0, S)
     s1 = np.clip(np.maximum(s1, c + 2), 0, S)
     levels = {"none": 1, "possible": 2, "halogen": 3}
+    floor = sat_floor(cloud)
     for i in range(n):
         if s1[i] <= s0[i]:
             continue
         zi = max(int(z[i]), 1)
         ks, lo_e, hi_e = _windows(float(mz[i]), zi, ppm, 0, 5)
         I, M = _window_sums(cloud.off, cloud.mz, cloud.inten, int(s0[i]), int(s1[i]), lo_e, hi_e)
-        got = _summarise(I, M, 0)
+        if not full[i]:
+            can = _can_call(I, M, 0, floor)
+            if can is None:
+                continue
+            if not can:
+                code[i] = 1                 # halogen_test's no_call: the verdict is "none" whatever the fit
+                continue
+        got = _summarise(I, M, 0, floor)
         if got is None:
             continue
-        rel, shift, r, usable, apex, lo, hi, inten, mzk = got
-        noise_rel = noise[i] / max(inten[0] / (hi - lo + 1), 1e-12) if noise[i] > 0 else 0.0
+        rel, shift, r, usable, apex, lo, hi, inten, mzk, n_top, n_drop = got
+        noise_rel = noise[i] / max(inten[0] / n_top, 1e-12) if noise[i] > 0 else 0.0
         res = halogen_test(rel, shift * zi, float(mz[i]), zi, ppm, noise_rel=min(noise_rel, 1.0), usable=usable,
                            polarity=cloud.polarity, quick=True)
         code[i] = levels[res["verdict"]]
         best[i] = res["best"] or ""
     return code, best
+
+
+def vote(codes) -> np.ndarray:
+    """per row of verdict codes from a feature's VOTE_FILES strongest files (0 = no pattern read there): True where at
+    least VOTE_MIN files were read and more than half of those show a halogen pattern"""
+    codes = np.asarray(codes)
+    read = (codes > 0).sum(axis=-1)
+    yes = (codes == 3).sum(axis=-1)
+    return (read >= VOTE_MIN) & (2 * yes > read)

@@ -1877,6 +1877,10 @@
       const head = h("div.ms1-verdict", verdictChip,
         t.delta_chi2 != null ? h("span.body-small.muted", `Δχ² ${fixed(t.delta_chi2, 1)} for the best halogen hypothesis against the best halogen-free one (9 = call, 4 = possible)`) : null);
       out.push(head);
+      if (R.hal(g) === 3 && t.verdict !== "halogen") {
+        out.push(h("p.body-small.ms2-timing.off", icon("info"), "The run calls this feature halogenated, from its strongest file or from most of " +
+          "its 5 strongest files; this file's pattern alone does not show it clearly. Pick another file above to compare."));
+      }
       if (t.verdict !== "none") {
         const line = headEl && headEl.querySelector(".head-line:last-of-type");
         if (line && !line.querySelector(".chip.halogen, .chip.maybe-halogen")) {

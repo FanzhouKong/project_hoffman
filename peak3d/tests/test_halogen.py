@@ -198,20 +198,22 @@ def test_json_clean():
 
 # ------------------------------------------------------------------ extraction from a point cloud ----
 def _cloud(ions, n_scans=60, dt=0.01, floor=50.0, seed=0):
-    """ions: (mz, rt_min, height, fwhm_min, formula) -> a Cloud with every isotopologue of each ion as its own
-    centroid (a resolved spectrum), Gaussian in time, plus a weak flat noise grid"""
+    """ions: (mz, rt_min, height, fwhm_min, formula[, sat]) -> a Cloud with every isotopologue of each ion as its own
+    centroid (a resolved spectrum), Gaussian in time, plus a weak flat noise grid. sat: a monoisotopic centroid
+    above this intensity sits 30 ppm high (a saturated detector, as on the MAFLD Q-TOF files)"""
     rng = np.random.default_rng(seed)
     rt = np.arange(n_scans) * dt
     mzs, vals, off = [], [], [0]
     for s in range(n_scans):
         m_s, v_s = [rng.uniform(100, 600, 40)], [rng.uniform(floor * 0.5, floor * 1.5, 40)]
-        for mz, t0, hgt, fwhm, formula in ions:
+        for mz, t0, hgt, fwhm, formula, *sat in ions:
             y = hgt * np.exp(-0.5 * ((rt[s] - t0) / (fwhm / 2.3548)) ** 2)
             if y < floor:
                 continue
             for shift, p in _fine_pattern(formula):
                 if p * y >= floor:
-                    m_s.append([mz + shift])
+                    bump = 30e-6 * mz if sat and shift == 0.0 and p * y > sat[0] else 0.0
+                    m_s.append([mz + shift + bump])
                     v_s.append([p * y])
         m = np.concatenate(m_s)
         v = np.concatenate(v_s)
@@ -252,7 +254,7 @@ def test_extract_pattern_and_feature():
     assert pat["rel"][j0] == 1.0
     assert pat["rel"][j0 + 2] == pytest.approx(0.65, abs=0.03)     # 37Cl and 13C2 centroids summed
     assert pat["shift"][j0 + 2] == pytest.approx(1.9977, abs=0.0005)
-    assert all(pat["usable"][j0:j0 + 5])
+    assert all(pat["usable"][j0:j0 + 5]) and pat["m_dropouts"] == 0
     assert len(pat["apex_mz"]) >= 5 and min(pat["apex_mz"]) >= m_dic - 2.3 and max(pat["apex_mz"]) <= m_dic + 5.7
     res = halogen.test_feature(cloud, m_dic, 1, s0, s1, ppm=5.0)
     assert res["test"]["verdict"] == "halogen" and res["test"]["best"] == "Cl2"
@@ -260,6 +262,7 @@ def test_extract_pattern_and_feature():
     res = halogen.test_feature(cloud, m_caf, 1, s0, s1, ppm=5.0)
     t = res["test"]
     assert t["verdict"] == "none" and not t["observed"]["usable"][2] and any("M+2" in f for f in t["flags"])
+    assert res["m_dropouts"] == 0           # an ion in one isotope window alone never removes a scan
     # the M+2 of diclofenac, taken as a feature: the peak two units below is flagged
     res = halogen.test_feature(cloud, m_dic + 1.99705, 1, s0, s1, ppm=5.0)
     assert any("2 mass units below" in f for f in res["test"]["flags"])
@@ -271,3 +274,81 @@ def test_extract_pattern_and_feature():
     code, best = halogen.test_groups(cloud, cloud.rt, mzs, rt, np.full(3, 0.20), np.full(3, 0.39), np.ones(3, int), 5.0)
     assert code.tolist() == [3, 1, 0] and best.tolist() == ["Cl2", t["best"], ""]
     assert [halogen.VERDICTS[c] for c in code] == ["yes", "no", ""]
+
+
+def test_saturated_m_dropout():
+    """the MAFLD Q-TOF case: at the top of a 2e6 peak the monoisotopic centroid sits 30 ppm high, out of its 5 ppm
+    window, while M+1 and M+2 are read. Those scans broke the co-elution check (M+2 'does not co-elute'); they are left
+    out now, so diclofenac keeps its Cl2 call and caffeine stays halogen-free"""
+    dic = {"C": 14, "H": 11, "Cl": 2, "N": 1, "O": 2}
+    caf = {"C": 8, "H": 10, "N": 4, "O": 2}
+    m_dic = sum(MASS[e] * n for e, n in dic.items()) + 1.00728
+    m_caf = sum(MASS[e] * n for e, n in caf.items()) + 1.00728
+    cloud = _cloud([(m_dic, 0.30, 2e6, 0.06, dic, 1.2e6), (m_caf, 0.30, 2e6, 0.06, caf, 1.2e6),
+                    (m_dic + 100, 0.10, 5e6, 0.06, caf)])            # the file's strongest ion: its top decade from 5e5
+    assert halogen.sat_floor(cloud) == pytest.approx(5e5, rel=0.01)
+    s0, s1 = 20, 40
+    pat = halogen.extract_pattern(cloud, m_dic, 1, s0, s1, ppm=5.0)
+    assert pat["m_dropouts"] >= 3                      # the scans above 1.2e6
+    assert pat["top_scans"][0] < pat["apex_scan"] < pat["top_scans"][1]
+    j0 = pat["k"].index(0)
+    assert pat["rel"][j0 + 2] == pytest.approx(0.65, abs=0.05) and all(pat["usable"][j0:j0 + 5])
+    res = halogen.test_feature(cloud, m_dic, 1, s0, s1, ppm=5.0)
+    assert res["test"]["verdict"] == "halogen" and res["test"]["best"] == "Cl2"
+    assert any("saturated M" in f for f in res["test"]["flags"])
+    res = halogen.test_feature(cloud, m_caf, 1, s0, s1, ppm=5.0)
+    assert res["m_dropouts"] >= 3 and res["test"]["verdict"] == "none"
+    # the pipeline's batch form agrees
+    mzs, rt = np.array([m_dic, m_caf]), np.full(2, 0.30)
+    code, best = halogen.test_groups(cloud, cloud.rt, mzs, rt, np.full(2, 0.20), np.full(2, 0.39), np.ones(2, int), 5.0)
+    assert code.tolist() == [3, 1] and best[0] == "Cl2"
+
+
+def test_m_dropouts_only_at_the_top():
+    """a scan whose M is low but whose implied M is small (the peak's edge), or a hole away from the apex, stays"""
+    I = np.array([[100.0, 10, 30], [1000, 100, 300], [0, 200, 600], [2000, 200, 600], [10, 50, 150]])
+    d = halogen._m_dropouts(I, 0, floor=1500.0)
+    assert d.tolist() == [False, False, True, False, False]       # scan 4: M 10, implied 500 < half the apex
+    assert not halogen._m_dropouts(I, 0, floor=2500.0).any()      # implied 2000: below the file's top decade
+    assert not halogen._m_dropouts(I, 0).any()                    # no floor given: no dropouts
+    I2 = I.copy()
+    I2[2, 1] = 10                                                 # M+1 disagrees: no drop
+    assert not halogen._m_dropouts(I2, 0, floor=1500.0).any()
+    I3 = np.array([[2000.0, 200, 600], [1500, 150, 450], [900, 90, 270], [300, 30, 90], [0, 120, 360], [200, 20, 60]])
+    assert not halogen._m_dropouts(I3, 0, floor=1000.0).any()     # the hole at scan 4 touches no scan at half the apex
+
+
+def test_vote_only_tests_match_full_verdicts():
+    """test_groups with full=False skips the fit where no halogen call is possible: the verdicts stay the same"""
+    dic = {"C": 14, "H": 11, "Cl": 2, "N": 1, "O": 2}
+    caf = {"C": 8, "H": 10, "N": 4, "O": 2}
+    m_dic = sum(MASS[e] * n for e, n in dic.items()) + 1.00728
+    m_caf = sum(MASS[e] * n for e, n in caf.items()) + 1.00728
+    cloud = _cloud([(m_dic, 0.30, 2e5, 0.06, dic), (m_caf, 0.30, 5e5, 0.06, caf),
+                    (m_caf + 2 * C13 + 0.0005, 0.36, 1e6, 0.05, {"C": 10, "H": 20}),
+                    (m_dic + 50, 0.25, 3e4, 0.06, dic), (m_caf + 80, 0.25, 4e3, 0.06, caf)])
+    mzs = np.array([m_dic, m_caf, m_dic + 50, m_caf + 80, 777.777])
+    args = (cloud, cloud.rt, mzs, np.full(5, 0.28), np.full(5, 0.18), np.full(5, 0.39), np.ones(5, int), 5.0)
+    c_full, b_full = halogen.test_groups(*args)
+    c_vote, b_vote = halogen.test_groups(*args, full=False)
+    assert c_vote.tolist() == c_full.tolist() and c_full[0] == 3
+    assert [b for b, c in zip(b_vote, c_vote) if c == 3] == [b for b, c in zip(b_full, c_full) if c == 3]
+
+
+def test_vote():
+    codes = np.array([[3, 3, 1, 0, 0],     # 2 of 3 read: yes
+                      [1, 3, 3, 3, 1],     # 3 of 5: yes
+                      [3, 1, 1, 0, 0],     # 1 of 3
+                      [3, 3, 0, 0, 0],     # only 2 read
+                      [3, 3, 2, 2, 0],     # 2 of 4 is not more than half
+                      [0, 3, 3, 3, 0]])    # nothing read in the strongest file, 3 of 3 in the next
+    assert halogen.vote(codes).tolist() == [True, True, False, False, False, True]
+
+
+def test_weak_feature_m_gaps_are_not_dropouts():
+    """a weak feature (far below the file's top intensity decade) whose M centroid is missing in a scan while noise
+    fills its wide isotope windows keeps every scan: that is noise, not saturation (MAFLD: 1,660 features moved from
+    no to maybe before this rule)"""
+    I = np.array([[3769.0, 1638, 3966], [0, 1446, 3612], [4157, 1268, 4519], [0, 1547, 3368], [6258, 2110, 2399]])
+    assert halogen._m_dropouts(I, 0, floor=8e5).sum() == 0
+    assert halogen._m_dropouts(I, 0, floor=1e3).sum() > 0           # the same scans would count near the top

@@ -14,7 +14,7 @@ This repository holds two things:
 Mosa is the app for `peak3d`: the same program, with a window and a browser interface.
 
 Download the file for your computer from the current release,
-[Mosa v1.3.0](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.3.0) (all releases:
+[Mosa v1.3.1](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.3.1) (all releases:
 [releases page](https://github.com/FanzhouKong/project_hoffman/releases)). Nothing else to install.
 
 | Computer | File | Start |
@@ -227,13 +227,16 @@ The standalone app above is the same GUI without a Python installation.
 
 **Halogen check.** Every run tests the MS1 isotope pattern of each monoisotopic feature, in the file where it is
 strongest, for chlorine and bromine (`--no-halogen-test` skips it): the ratios M+1..M+4 / M, summed over the top
-half of the peak, are fitted under elemental hypotheses (no halogen, S, S2, Si4-12 for siloxanes, Cl1-4, Br1-3,
+half of the peak (scans at the top where M's centroid is missing or far too low for its own M+1 and M+2 while
+those imply an M in the file's top intensity decade, a saturated M pushed out of its window, are left out), are fitted under elemental hypotheses (no halogen, S, S2, Si4-12 for siloxanes, Cl1-4, Br1-3,
 BrCl, Br2Cl, BrCl2; the carbon count from M+1, N, O, P and H then filling the ion's mass), and where the mass
 accuracy allows, the spacing of M+2 adds evidence (37Cl and 81Br sit 0.010 and 0.009 Da below 13C2). A halogen is
 called when its best hypothesis beats the best halogen-free one by 9 chi-square units and fits the pattern itself,
 with its M+2 where its isotope puts it; "possible" above 4 or when one of those fails. A window that does not
 co-elute with M, or whose position is outside any isotopologue (the +2.016 Da homologue of a co-eluting lipid is
-the common case), is left out; a saturated M and a weak signal are flagged. The table gets `possible_halogen` (yes / maybe /
+the common case), is left out; a saturated M and a weak signal are flagged. A feature its strongest file does not
+call is still called when most of its five strongest files with a readable pattern (at least three) call it: one
+file's pattern can be spoiled by an interference or a flat background trace. The table gets `possible_halogen` (yes / maybe /
 no, empty for isotopes and features without signal) and `halogen_pattern` (the best hypothesis, e.g. Cl2); the
 feature list shows them as a **Halogen** column with a **Possible halogen** filter, and a called feature carries a
 chip in its header. The compositions shown are pattern models, not identifications.

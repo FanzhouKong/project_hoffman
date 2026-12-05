@@ -79,6 +79,13 @@ def _warm_jit():
                 one(100), one(95), one(105), one(5), one(15))
     from .gapfill import fill_file as _ff
     _ff(cloud, TableWarp.identity(cloud.rt), np.array([300.0]), np.array([0.5]), np.array([0.05]), 5.0)
+    # the halogen check runs in spawned workers too: its kernels (window sums, the M-dropout scan with a floor, the
+    # composition balance) once here; a full test and a vote-only one, and a fit with the halogen hypotheses
+    from . import halogen as _H
+    _H.test_groups(cloud, cloud.rt, np.array([300.0, 400.0]), np.array([0.5, 0.7]), np.array([0.45, 0.65]),
+                   np.array([0.55, 0.75]), np.ones(2, np.int64), 5.0, 0.0, full=np.array([True, False]))
+    _H.halogen_test(np.array([1.0, 0.11, 0.34, 0.03, 0.01, 0.0]), np.array([0.0, 1.0034, 1.9971, 3.0005, 4.0, 5.0]),
+                    300.0, 1, 5.0, polarity="pos", quick=True)
     from .tsv import warm
     warm()
 
@@ -225,42 +232,70 @@ def _fill_one(job):
 
 
 def _halogen_one(job):
-    stem, cache_dir, native, corr, g_mz, g_rt, g_lo, g_hi, g_z, ppm, idx, noise = job
+    stem, cache_dir, native, corr, g_mz, g_rt, g_lo, g_hi, g_z, ppm, idx, noise, slot = job
     from .halogen import test_groups
     cloud = Cloud.load_npz(Path(cache_dir) / f"{stem}.npz")
-    code, best = test_groups(cloud, corr, g_mz, g_rt, g_lo, g_hi, g_z, ppm, noise)
-    return idx, code, best
+    code, best = test_groups(cloud, corr, g_mz, g_rt, g_lo, g_hi, g_z, ppm, noise, full=slot == 0)
+    return idx, slot, code, best
 
 
 def _halogen_columns(stems, cache_dir, res, cons, H, keep_g, g_iso, g_z, g_noise, ppm, cores, log):
     """possible_halogen (yes / maybe / no, empty = not tested) and halogen_pattern (the best hypothesis) per group:
-    the MS1 isotope pattern of every kept monoisotopic group in the file where it is strongest (peak3d.halogen)"""
+    the MS1 isotope pattern of every kept monoisotopic group in the file where it is strongest (peak3d.halogen), and
+    in its next strongest files: a group the strongest file does not call is still a halogen when most of its
+    VOTE_FILES strongest files with a readable pattern call it (halogen.vote; the strongest file's own pattern can be
+    spoiled, e.g. by an interference or a flat background trace). Returns (verdicts, best names, groups tested,
+    groups called by the vote)."""
+    from .halogen import VERDICTS, VOTE_FILES, vote
     G, N = H.shape
     code = np.zeros(G, np.uint8)
     best = np.array([""] * G, dtype=object)
-    test = keep_g & (g_iso == 0) & (H.max(axis=1) > 0)
-    f_best = H.argmax(axis=1)
+    rows = np.flatnonzero(keep_g & (g_iso == 0) & (H.max(axis=1) > 0))
+    if len(rows) == 0:
+        return np.array([VERDICTS[c] for c in code], dtype=object), best, 0, 0
+    nv = min(VOTE_FILES, N)
+    Ht = H[rows]
+    top = np.argpartition(-Ht, nv - 1, axis=1)[:, :nv] if nv < N else np.tile(np.arange(N), (len(rows), 1))
+    ht = np.take_along_axis(Ht, top, axis=1)
+    o = np.lexsort((top, -ht), axis=-1)              # strongest first; ties to the lower file index, like argmax
+    top = np.take_along_axis(top, o, axis=1)
+    has = np.take_along_axis(ht, o, axis=1) > 0
+    r_i = np.repeat(np.arange(len(rows)), nv)[has.ravel()]
+    slot = np.tile(np.arange(nv), len(rows))[has.ravel()]
+    f_i = top.ravel()[has.ravel()]
+    order = np.argsort(f_i, kind="stable")
+    r_i, slot, f_i = r_i[order], slot[order], f_i[order]
+    cut = np.flatnonzero(np.diff(f_i)) + 1
     jobs = []
-    for k, s in enumerate(stems):
-        idx = np.flatnonzero(test & (f_best == k))
-        if len(idx) == 0:
+    for a, b_ in zip(np.r_[0, cut], np.r_[cut, len(f_i)]):         # one job per file
+        if b_ <= a:
             continue
+        s = stems[int(f_i[a])]
+        idx = rows[r_i[a:b_]]
         fa = res.files[s]
         native = np.interp(cons["rt"][idx], fa.warp.corr, fa.warp.native)
         own_mz = cons["mz"][idx] / (1.0 - fa.mz_offset_at(native) * 1e-6)    # on this file's own scale
         jobs.append((s, str(cache_dir), fa.warp.native, fa.warp.corr, own_mz, cons["rt"][idx], cons["rt_min"][idx],
-                     cons["rt_max"][idx], g_z[idx], ppm, idx, g_noise[idx]))
+                     cons["rt_max"][idx], g_z[idx], ppm, r_i[a:b_], g_noise[idx], slot[a:b_]))
     n_workers = max(1, min(len(jobs), cores))
     if n_workers == 1 or len(jobs) <= 1:
         out = [_halogen_one(j) for j in jobs]
     else:
         with get_context("spawn").Pool(n_workers) as pool:
             out = pool.map(_halogen_one, jobs, chunksize=1)
-    for idx, c, b in out:
-        code[idx] = c
-        best[idx] = b
-    from .halogen import VERDICTS
-    return np.array([VERDICTS[c] for c in code], dtype=object), best, int(test.sum())
+    C = np.zeros((len(rows), nv), np.uint8)
+    B = np.full((len(rows), nv), "", dtype=object)
+    for ri, sl, c, b in out:
+        C[ri, sl] = c
+        B[ri, sl] = b
+    code[rows] = C[:, 0]
+    best[rows] = B[:, 0]
+    rescued = (C[:, 0] != 3) & vote(C)
+    if rescued.any():
+        first_yes = np.argmax(C[rescued] == 3, axis=1)              # the strongest file that shows the pattern
+        code[rows[rescued]] = 3
+        best[rows[rescued]] = B[rescued][np.arange(int(rescued.sum())), first_yes]
+    return np.array([VERDICTS[c] for c in code], dtype=object), best, len(rows), int(rescued.sum())
 
 
 def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | None = None):
@@ -487,7 +522,7 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
             feats[s]["role"] = comp["role"].values[feats[s]["group_id"].values]
         write_features(feats[s], features_dir / f"{s}.tsv")
 
-    # halogen check: the MS1 isotope pattern of every kept monoisotopic group, in its strongest file
+    # halogen check: the MS1 isotope pattern of every kept monoisotopic group, in its strongest files
     hal = np.array([""] * G, dtype=object)
     hal_best = np.array([""] * G, dtype=object)
     if not getattr(args, "no_halogen_test", False) and N > 0:
@@ -495,11 +530,11 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
         order_n = np.argsort(A["height"].values)
         g_noise = np.zeros(G)
         g_noise[gid[order_n]] = A["noise"].values[order_n]       # the strongest member's cell noise
-        hal, hal_best, n_tested = _halogen_columns(stems, cache_dir, res, cons, H, keep_g, g_iso, g_z, g_noise,
-                                                   float(getattr(args, "ppm", 5.0)), args.cores, log)
+        hal, hal_best, n_tested, n_voted = _halogen_columns(stems, cache_dir, res, cons, H, keep_g, g_iso, g_z,
+                                                            g_noise, float(getattr(args, "ppm", 5.0)), args.cores, log)
         stage_times["halogen_s"] = round(time.perf_counter() - tic, 3)
-        log(f"halogen check: {int((hal == 'yes').sum())} halogen patterns and {int((hal == 'maybe').sum())} possible "
-            f"among {n_tested} monoisotopic groups ({stage_times['halogen_s']} s)")
+        log(f"halogen check: {int((hal == 'yes').sum())} halogen patterns ({n_voted} from the strongest files' vote) and "
+            f"{int((hal == 'maybe').sum())} possible among {n_tested} monoisotopic groups ({stage_times['halogen_s']} s)")
     # tables
     base = pd.DataFrame({"group_id": np.arange(G), "mz": cons["mz"], "rt": cons["rt"], "rt_min": cons["rt_min"],
                          "rt_max": cons["rt_max"], "n_detected": cons["n_detected"].astype(int),
