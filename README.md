@@ -373,6 +373,26 @@ pytest peak3d/tests -m "not perf"
   `NUMBA_CACHE_DIR` to a writable folder.
 
 <a id="benchmark-peakbench"></a>
+## Use from Python
+
+`peak3d.api` is the entry point for programs that call Mosa as a library (a service, a notebook, another
+pipeline). `peak3d pick` and `peak3d process` pick every file through the same functions, so the features are the
+ones the command line writes. These names and signatures are kept stable across releases; the other modules may
+change.
+
+```python
+from peak3d.api import pick_file
+
+r = pick_file("run1.mzML", keep_rejected=True)   # polarity="pos" / "neg" for a polarity-switching file
+r.features       # the table of features/run1.tsv (rt in minutes)
+r.rejected       # the candidates that were not reported, each with its `reason`
+r.params         # the parameters estimated for this file
+r.cloud.eic(301.1410, ppm=10)                    # the raw trace behind any m/z
+```
+
+`prepare(cloud)` and `pick_prepared(cloud, params)` are the two halves, for callers that keep the corrected cloud
+(`cloud.save_npz`) between them.
+
 ## Benchmark (peakbench)
 
 Benchmark of LC-MS feature detection for **coverage** (are real peaks found?) and
