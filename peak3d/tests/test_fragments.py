@@ -61,12 +61,13 @@ def test_adducts():
         assert fr.base_ion(a) == "[M+H]+", a
     for a in ("[M-H]-", "[M+Cl]-", "[M+FA-H]-", "[M+CH3COO]-", "[M-H]1-"):
         assert fr.base_ion(a) == "[M-H]-", a
-    assert fr.base_ion("[M]+", 1) == "[M+H]+"           # a permanent cation
-    for a in ("[M+Na]+", "[M+K]+", "[M+2H]2+", "[2M+H]+", "[M]+", "[M+H]-", ""):
+    assert fr.base_ion("[M]+", 1) == fr.base_ion("[Cat]+", 1) == "[M+H]+"           # a permanent cation
+    for a in ("[M+Na]+", "[M+K]+", "[M+2H]2+", "[2M+H]+", "[M]+", "[Cat]+", "[Cat]2+", "[M+H]-", ""):
         with pytest.raises(fr.Unsupported):
             fr.base_ion(a)
-    p = fr.annotate("C[N+](C)(C)CCO", "[M]+", [104.1070, 60.0808])["peaks"]       # choline
-    assert p[0]["formula"] == "C5H14NO" and p[1]["formula"] == "C3H10N"
+    for a in ("[M]+", "[Cat]+"):
+        p = fr.annotate("C[N+](C)(C)CCO", a, [104.1070, 60.0808])["peaks"]       # choline
+        assert p[0]["formula"] == "C5H14NO" and p[1]["formula"] == "C3H10N"
 
 
 @pytest.mark.parametrize("smi, why", [("not a smiles", "read"), ("", "too large|read"), ("C[Si](C)(C)O", "Si"), ("[2H]C(=O)O", "H|isotope"),

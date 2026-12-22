@@ -35,13 +35,13 @@ def available() -> bool:
 
 def base_ion(adduct: str, charge: int = 0) -> str:
     """"[M+H]+" or "[M-H]-": the ion whose fragments an adduct's spectrum shows. charge: the structure's own (a
-    permanent cation measured as [M]+)"""
+    permanent cation measured as it is: [M]+, or [Cat]+ in some libraries)"""
     a = "".join((adduct or "").split())
     core, sign = a, ""
     if a.startswith("[") and "]" in a:
         core, sign = a[1:].split("]", 1)
     sign = {"1+": "+", "+1": "+", "1-": "-", "-1": "-"}.get(sign, sign)
-    if core in _POS and sign in ("+", "") or core == "M" and sign == "+" and charge == 1:
+    if core in _POS and sign in ("+", "") or core in ("M", "Cat") and sign == "+" and charge == 1:
         return "[M+H]+"
     if core in _NEG and sign in ("-", ""):
         return "[M-H]-"

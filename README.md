@@ -14,7 +14,7 @@ This repository holds two things:
 Mosa is the app for `peak3d`: the same program, with a window and a browser interface.
 
 Download the file for your computer from the current release,
-[Mosa v1.4.0](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.4.0) (all releases:
+[Mosa v1.4.1](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.4.1) (all releases:
 [releases page](https://github.com/FanzhouKong/project_hoffman/releases)). Nothing else to install.
 
 | Computer | File | Start |
@@ -229,7 +229,7 @@ mass error. The assignment is [Asteroid](https://github.com/FanzhouKong/asteroid
 bond-cut limit, ranked by the energy of the bonds broken. It is the best guess for that structure, not proof of it, and
 the line under the drawing says when another piece fits equally well. Peaks are assigned within the search's fragment
 tolerance, at most 3 mDa or 10 ppm. It covers protonated and deprotonated molecules (also as [M+NH4]+, water losses,
-[M+Cl]- and formate or acetate adducts) with C H N O P S F Cl Br I and up to 63 heavy atoms; sodium adducts are left
+[M+Cl]- and formate or acetate adducts) and permanent cations ([M]+ or [Cat]+) with C H N O P S F Cl Br I and up to 63 heavy atoms; sodium adducts are left
 out. It is computed when asked for, so it works in the app and not in `report.html`.
 
 The standalone app above is the same GUI without a Python installation.
