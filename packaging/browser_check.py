@@ -13,6 +13,7 @@ import argparse
 import csv
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -171,6 +172,43 @@ def open_results(page, results: Path):
     page.get_by_role("button", name="Download table").wait_for(timeout=60_000)
 
 
+def check_fragments(page, save: Path):
+    """pointing at a peak lights up its piece of the candidate's structure: as many atoms as the ion formula in the line
+    below the drawing has heavy atoms, for the measured and the library spectrum; nothing stays lit afterwards"""
+    line = page.locator(".frag-line")
+    rows = page.locator("table.data tbody tr:has(td.id-cell)").filter(visible=True)
+    for i in range(min(rows.count(), 20)):
+        rows.nth(i).click()
+        if page.locator(".cmp-pic svg").count():
+            break
+    else:
+        fail("fragments: no feature with a drawn candidate")
+    page.wait_for_function("() => /Hover over a peak/.test((document.querySelector('.frag-line') || {}).textContent || '')", timeout=60_000)
+    idle = line.text_content()
+    canvas = page.locator(".spec-head + div canvas").first
+    canvas.scroll_into_view_if_needed()
+    box = canvas.bounding_box()
+    seen = {}
+    for side, y in (("measured", 0.40), ("library", 0.60)):
+        for x in range(40, int(box["width"]) - 10, 4):
+            page.mouse.move(box["x"] + x, box["y"] + y * box["height"])
+            m = re.match(r"([A-Z][A-Za-z0-9]*)[\u207a\u207b] ", line.text_content())
+            lit = page.locator(".frag-light circle").count()
+            want = sum(int(k or 1) for el, k in re.findall(r"([A-Z][a-z]?)(\d*)", m.group(1)) if el != "H") if m else 0
+            if lit != want:
+                fail(f"fragments: {lit} atoms lit for {line.text_content()!r}")
+            if m and (side, m.group(1)) not in seen:
+                seen[side, m.group(1)] = lit
+                if len(seen) == 1:
+                    page.screenshot(path=str(save / "fragment.png"))
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] - 60)
+    if page.locator(".frag-light").count() or line.text_content() != idle:
+        fail("fragments: the piece stays lit after the pointer left the plot")
+    if {s for s, _ in seen} != {"measured", "library"}:
+        fail(f"fragments: lit only for {sorted(seen)}")
+    print(f"fragments: {idle} Lit: {', '.join(f'{s} {f}' for s, f in seen)}", flush=True)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True, help="the app's link, with its token")
@@ -197,6 +235,7 @@ def main(argv=None):
             page.screenshot(path=str(a.save / "open_failed.png"))
             fail(f"opening {results} in the app: {e}")
         page.screenshot(path=str(a.save / "features.png"))
+        check_fragments(page, a.save)
         # the toolbar: the listed rows as a table, their candidates as JSON
         t = download(page, page.get_by_role("button", name="Download table").click, a.save, "Download table")
         head = t.read_text(encoding="utf-8").splitlines()

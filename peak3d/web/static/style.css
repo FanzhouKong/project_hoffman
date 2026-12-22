@@ -592,6 +592,10 @@ td.id-cell .star-ic.mini { margin-right: 1px; vertical-align: -1px; }
 .hits td.r.muted { color: var(--ink-3); }
 .compound { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 14px; align-items: start; margin-top: 10px; }
 .cmp-pic .structure { width: 190px; min-height: 130px; }
+.frag-light { stroke: #ffc83d; fill: #ffc83d; }         /* on the drawing's own white, in both themes */
+.frag-light line { stroke-linecap: round; }
+.frag-light circle { stroke: none; }
+.frag-line { width: 190px; min-height: 4.2em; margin: 4px 0 0; overflow-wrap: anywhere; }
 .cmp-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .cmp-name { font: 600 15px/1.3 var(--font); color: var(--ink); overflow-wrap: anywhere; }
 .cmp-score { font: 600 20px/1.2 var(--font); color: var(--success); }

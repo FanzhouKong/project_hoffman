@@ -643,6 +643,8 @@
   // ppm (optional) = the window is the larger of tol and ppm x m/z, shift (optional, ppm) = the top spectrum's file
   // offset, taken out before matching as the search does. Each side is scaled to its own base peak (100); peaks with a
   // partner on the other side within the window are drawn in the series colour, the rest in the neutral grey.
+  // onPeak (optional) = called with (side, index) of the peak under the pointer (side 0 = top), with (null) when it
+  // leaves; peakNote (optional) = (side, index) => a line of plain text for the peak's tooltip.
   class Mirror extends Chart {
     // drag across to zoom into an m/z range, double-click to see the whole spectrum again
     constructor(el, spec) {
@@ -776,13 +778,23 @@
       for (let i = 0; i < r.mz.length; i++) { const d = Math.abs(this.sx(r.mz[i]) - px); if (d < bd) { bd = d; best = i; } }
       const prev = this.hoverPk;
       this.hoverPk = best >= 0 ? [si, best] : null;
-      if (String(prev) !== String(this.hoverPk)) this.draw();
+      if (String(prev) !== String(this.hoverPk)) {
+        this.draw();
+        if (this.spec.onPeak) this.spec.onPeak(...(this.hoverPk || [null]));
+      }
       if (best < 0) return this.hideTip();
+      const note = this.spec.peakNote ? this.spec.peakNote(si, best) : "";
       const name = si ? this.spec.bottomLabel || "library" : this.spec.topLabel || "query";
       this.showTip(this.sx(r.mz[best]), this.sy((si ? -1 : 1) * r.rel[best]),
-        `<b>m/z ${P3.fixed(r.mz[best], 4)}</b><br>${P3.fixed(r.rel[best], 1)} % · ${name}${this.sides.length === 2 ? (r.hit[best] ? " · matched" : " · unmatched") : ""}`);
+        `<b>m/z ${P3.fixed(r.mz[best], 4)}</b><br>${P3.fixed(r.rel[best], 1)} % · ${name}${this.sides.length === 2 ? (r.hit[best] ? " · matched" : " · unmatched") : ""}${note ? "<br>" + note.replace(/[<&]/g, " ") : ""}`);
     }
-    onLeave() { this.hideTip(); if (this.hoverPk) { this.hoverPk = null; this.draw(); } }
+    onLeave() {
+      this.hideTip();
+      if (!this.hoverPk) return;
+      this.hoverPk = null;
+      this.draw();
+      if (this.spec.onPeak) this.spec.onPeak(null);
+    }
   }
 
   // ---------------------------------------------------------------- legend

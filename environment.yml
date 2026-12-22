@@ -13,4 +13,5 @@ dependencies:
   - pyteomics>=4.6
   - lxml>=4.9
   - matplotlib>=3.7
+  - rdkit>=2023.9.1
   - pytest

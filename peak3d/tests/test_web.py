@@ -907,6 +907,24 @@ def test_eic_through_the_server(processed, tmp_path):
         httpd.server_close()
 
 
+def test_fragments_through_the_server(gui):
+    """the fragment request behind the structure highlighting; what cannot be annotated answers with a reason"""
+    pytest.importorskip("rdkit")
+    c, _, _ = gui
+    q = {"smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "adduct": "[M+H]+", "mz": [138.0662, 300.0]}
+    code, r = c.json("/api/fragments", q)
+    assert code == 200 and r["peaks"][0]["formula"] == "C6H8N3O" and r["peaks"][1] is None and len(r["elements"]) == 14
+    code, r = c.json("/api/fragments", {**q, "adduct": "[M+Na]+"})
+    assert code == 200 and "[M+Na]+" in r["reason"] and "peaks" not in r
+    for bad in ({"mz": None}, {"mz": ["x"]}, {"mz": [-1]}, {"mz": [1.0] * 2001}, {"tol": "a"}, {"ppm": -1}):
+        assert c.json("/api/fragments", {**q, **bad})[0] == 400, bad
+    assert c.req("/api/fragments", q, token=False)[0] == 403
+    # only the app offers it: a report has no server to ask
+    st = ROOT / "peak3d" / "web" / "static"
+    assert "opts.fragments" in (st / "viewer.js").read_text(encoding="utf-8")
+    assert '"/api/fragments"' in (st / "app.js").read_text(encoding="utf-8")
+
+
 def test_line_chart_zoom_and_eic_button_in_the_scripts():
     """the front end: the line chart zooms (drag, box, wheel, buttons), a feature's chromatograms use it, and the
     Features tab offers Extract EIC only with the app's server (opts.eic)"""

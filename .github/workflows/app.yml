@@ -92,6 +92,9 @@ jobs:
           echo "run: $st"; test "$st" = done && test -f gui_out/report.html
           code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8799/api/results/bundle?path=$(python -c 'import os,urllib.parse; print(urllib.parse.quote(os.path.join(os.getcwd(), "gui_out")))')" -H "X-Peak3d-Token: ci")
           echo "results: HTTP $code"; test "$code" = 200
+          # the fragment highlighting (RDKit and Asteroid inside the app): caffeine's m/z 138.0662 is C6H8N3O+
+          fr=$(api -X POST -d '{"smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "adduct": "[M+H]+", "mz": [138.0662]}' http://127.0.0.1:8799/api/fragments); echo "$fr"
+          echo "$fr" | grep -q C6H8N3O
       - name: Double-click start (no arguments) serves the app
         run: |
           "$BIN" > app.log 2>&1 &

@@ -710,6 +710,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._ms1(body)
             if url.path == "/api/results/eic":
                 return self._eic(body)
+            if url.path == "/api/fragments":
+                return self._fragments(body)
             m = re.fullmatch(r"/api/runs/(\w+)/cancel", url.path)
             if m and m.group(1) in self.app.runs:
                 self.app.runs[m.group(1)].cancel()
@@ -990,6 +992,28 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "lo_ppm and hi_ppm must lie between 0 and 1000 ppm")
         offset = bundle.file_offsets(out).get(stem, 0.0) if body.get("offset", True) else None
         return self._json(bundle.extract_eic(out, out / ".cache", stem, mz, ppm, offset, lo, hi))
+
+    def _fragments(self, body):
+        """which piece of a structure each peak is (peak3d/fragments.py): {"smiles", "adduct", "mz": [...], "tol"?,
+        "ppm"?}; answers {"ion", "elements", "peaks"}, or {"reason"} when this structure or ion cannot be annotated"""
+        from .. import fragments
+        if not fragments.available():
+            return self._json({"reason": "Fragment highlighting needs RDKit (pip install rdkit)."})
+        mz = body.get("mz")
+        try:
+            mz = [float(v) for v in mz]
+            tol = float(fragments.TOL_DA if body.get("tol") is None else body["tol"])
+            ppm = float(fragments.TOL_PPM if body.get("ppm") is None else body["ppm"])
+        except (TypeError, ValueError):
+            return self._error(400, "mz must be a list of numbers, tol and ppm numbers")
+        if len(mz) > fragments.MAX_PEAKS or not all(math.isfinite(v) and v > 0 for v in mz):
+            return self._error(400, f"mz must hold at most {fragments.MAX_PEAKS} values above 0")
+        if not all(math.isfinite(v) and v >= 0 for v in (tol, ppm)):
+            return self._error(400, "tol and ppm must be 0 or more")
+        try:
+            return self._json(fragments.annotate(str(body.get("smiles") or ""), str(body.get("adduct") or ""), mz, tol, ppm))
+        except fragments.Unsupported as e:
+            return self._json({"reason": str(e)})
 
     def _identify(self, body):
         """identity search of this output's MS2 spectra against one or more .msp / .pkl libraries ("libraries": their

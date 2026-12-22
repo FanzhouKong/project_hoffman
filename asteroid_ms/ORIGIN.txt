@@ -1,0 +1,2 @@
+This folder is the asteroid_ms package of https://github.com/FanzhouKong/asteroid at commit
+70ed49ad3ef29d93bff96c2d3ce7edda5171c4d1, unchanged. Change it there and copy it here again.

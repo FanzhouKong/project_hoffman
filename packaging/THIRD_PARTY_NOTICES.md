@@ -13,6 +13,7 @@ in its metadata folder inside the app (`_internal/<package>-<version>.dist-info/
 | json_tricks | BSD | https://github.com/mverleg/pyjson_tricks |
 | pathvalidate | MIT | https://github.com/thombashi/pathvalidate |
 | smiles-drawer 2.4.1 (structure drawings) | MIT | https://github.com/reymond-group/smilesDrawer |
+| RDKit (fragment highlighting) | BSD 3-Clause | https://www.rdkit.org |
 | numpy, scipy, pandas, numba, llvmlite, matplotlib, statsmodels, lxml, pyteomics, psims | BSD-style / MIT / Apache 2.0 | their PyPI pages |
 | Python | Python Software Foundation licence | https://www.python.org |
 

@@ -553,7 +553,8 @@
       const ms1 = (group_id, file) => post("/api/results/ms1", { path, group_id, file });
       const eic = (file, mz, ppm, offset, lo, hi) => post("/api/results/eic", Object.assign({ path, file, mz, ppm, offset },
         lo != null && hi != null ? { lo_ppm: lo, hi_ppm: hi } : {}));
-      S.viewer = P3.viewer.mount(holder, b, { tab: S.viewerTab, onTab: (t) => (S.viewerTab = t), exportTable, skip: S.skipBy[path] || [], onSkip, identify, annotate, note, ms1, eic, browseLibrary, methods: S.info.methods || {} });
+      const fragments = (smiles, adduct, mz, tol, ppm) => post("/api/fragments", { smiles, adduct, mz, tol, ppm });
+      S.viewer = P3.viewer.mount(holder, b, { tab: S.viewerTab, onTab: (t) => (S.viewerTab = t), exportTable, skip: S.skipBy[path] || [], onSkip, identify, annotate, note, ms1, eic, fragments, browseLibrary, methods: S.info.methods || {} });
     } catch (e) {
       holder.replaceChildren(h("div.page", h("div.banner.error", { style: { marginTop: "16px" } }, icon("error"), h("div", e.message))));
     }

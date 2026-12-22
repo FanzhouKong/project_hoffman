@@ -16,6 +16,9 @@ datas += collect_data_files("psims") + collect_data_files("pyteomics")
 hiddenimports = (collect_submodules("peak3d", filter=lambda m: ".tests" not in m) + collect_submodules("psims")
                  + collect_submodules("specdenoise", filter=lambda m: ".tests" not in m))
 binaries = []
+# the fragment highlighting: Asteroid with its bond-energy tables, and the parts of RDKit it uses
+datas += collect_data_files("asteroid_ms") + copy_metadata("rdkit")
+hiddenimports += collect_submodules("asteroid_ms")
 # asari (pip install .[asari]) rides along: the app runs it as `peak3d _asari ...`. Its packages bring data files
 # (asari/db, the pymzml OBO files); the metadata (with each licence) reports the version and keeps the notices
 for pkg in ("asari", "mass2chem", "khipu", "jms", "metDataModel", "pymzml", "ms_entropy"):

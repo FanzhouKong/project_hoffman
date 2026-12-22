@@ -1100,7 +1100,8 @@
       annoEl.replaceChildren(...annoColumn(g));
     }
 
-    // a structure drawing of the candidate (smiles-drawer, offline), or why there is none
+    // a structure drawing of the candidate (smiles-drawer, offline), or why there is none. box.mol: the drawn atoms in
+    // the order of the SMILES (explicit hydrogens left out), for lightFragment
     function structure(b) {
       const box = h("div.structure");
       const none = (why) => box.replaceChildren(h("p.body-small.muted", why),
@@ -1114,13 +1115,43 @@
       svg.setAttribute("aria-label", `structure of ${b.name}`);
       box.append(svg);
       try {
-        const d = new window.SmilesDrawer.SvgDrawer({ width: 260, height: 190, padding: 12, bondThickness: 1.1 });
-        window.SmilesDrawer.parse(b.smiles, (tree) => { try { d.draw(tree, svg, "light"); } catch (e) { none("This SMILES could not be drawn."); } },
+        const d = new window.SmilesDrawer.SvgDrawer({ width: 260, height: 190, padding: 12, bondThickness: 1.1,
+          compactDrawing: !opts.fragments });        // every atom drawn by itself where fragments light up (not "F3C" as one)
+        window.SmilesDrawer.parse(b.smiles, (tree) => { try { d.draw(tree, svg, "light"); box.mol = drawnAtoms(d, svg); } catch (e) { none("This SMILES could not be drawn."); } },
           () => none("This SMILES could not be read."));
       } catch (e) {
         none("This SMILES could not be drawn.");
       }
       return box;
+    }
+
+    // what lightFragment needs of a finished drawing: atoms {el, x, y} numbered as in the SMILES, and their bonds
+    function drawnAtoms(d, svg) {
+      const G = d.preprocessor.graph, at = new Map(), atoms = [];
+      for (const q of G.vertices) {
+        if (q.value.idx == null || q.value.element === "H") continue;
+        at.set(q.id, atoms.length);
+        atoms.push({ el: q.value.element, x: q.position.x, y: q.position.y });
+      }
+      const bonds = G.edges.filter((e) => e.bondType !== "." && at.has(e.sourceId) && at.has(e.targetId)).map((e) => [at.get(e.sourceId), at.get(e.targetId)]);
+      return { svg, atoms, bonds, len: d.opts.bondLength || 30 };
+    }
+
+    // colour a piece of the drawn structure behind its bonds and letters (list: atom numbers; null: none)
+    function lightFragment(mol, list) {
+      const old = mol.svg.querySelector(".frag-light");
+      if (old) old.remove();
+      if (!list) return;
+      const NS = "http://www.w3.org/2000/svg", g = document.createElementNS(NS, "g"), on = new Set(list);
+      g.setAttribute("class", "frag-light");
+      const put = (tag, at) => { const e = document.createElementNS(NS, tag); for (const k in at) e.setAttribute(k, at[k]); g.append(e); };
+      for (const [i, j] of mol.bonds) {
+        if (!on.has(i) || !on.has(j)) continue;
+        const p = mol.atoms[i], q = mol.atoms[j];
+        put("line", { x1: p.x, y1: p.y, x2: q.x, y2: q.y, "stroke-width": 0.62 * mol.len });
+      }
+      for (const i of on) put("circle", { cx: mol.atoms[i].x, cy: mol.atoms[i].y, r: 0.38 * mol.len });
+      mol.svg.prepend(g);
     }
 
     // where the spectra behind the shown copy were taken, against the chromatogram: the merged ones (consensus) or the
@@ -1241,7 +1272,52 @@
         out.push(h("div.spec-head", tabs, R.dnHits || !R.id ? null : h("span.body-small.muted", "Search again to score the denoised spectra")));
       }
       const specEl = h("div");
-      const chart = track(P3.plot.mirror(specEl, Object.assign({ height: 250, tol: (R.id && R.id.h.fragment_tol) || 0.02 }, spectrum())));
+      // the fragment under the pointer: its atoms light up in the candidate's structure (the app's server works out which
+      // piece of the structure each peak is, for all peaks of both spectra at once when a candidate is shown)
+      const fragEl = h("p.body-small.muted.frag-line", { "aria-live": "polite" });
+      let frag = null, fragWhy = "", fragTurn = 0, mol = null;
+      const fragAt = (si, i) => (frag ? frag.peaks[si].get(i) : undefined);
+      const ionText = (f) => f.formula + (frag.ion.endsWith("+") ? "\u207a" : "\u207b");
+      const onPeak = (si, i) => {
+        if (!opts.fragments) return;
+        const f = si == null ? undefined : fragAt(si, i);
+        if (mol) lightFragment(mol, f ? f.atoms : null);
+        if (!frag || si == null) { fragEl.textContent = fragWhy; return; }
+        fragEl.textContent = f ? `${ionText(f)} \u00b7 ${fixed(f.ppm, 1)} ppm` + (f.group === "cut" ? "" : ` \u00b7 ${f.group} lost, its two sides joined`) +
+          (f.tied ? " \u00b7 another piece fits equally well" : "") : f === null ? "No piece of this structure fits this peak." : "Too weak a peak to be worked out.";
+      };
+      const peakNote = (si, i) => { const f = fragAt(si, i); return f ? ionText(f) : ""; };
+      const chart = track(P3.plot.mirror(specEl, Object.assign({ height: 250, tol: (R.id && R.id.h.fragment_tol) || 0.02, onPeak, peakNote }, spectrum())));
+      const askFragments = (b) => {
+        const turn = ++fragTurn;
+        frag = null;
+        const say = (t) => { fragWhy = t; onPeak(...(chart.hoverPk || [null])); };
+        if (!opts.fragments || !b || !b.smiles || !mol) { say(""); return; }
+        say("Working out the fragments\u2026");
+        const s = chart.spec, k = 1 - (s.shift || 0) * 1e-6, mz = [], at = [];    // measured peaks as the search matched them
+        [s.top, s.bottom].forEach((r, si) => {
+          if (!r) return;
+          let idx = Array.from(r.mz.keys());
+          if (idx.length > 1000) idx = idx.sort((p, q) => r.inten[q] - r.inten[p]).slice(0, 1000);    // the strongest
+          for (const i of idx) if (r.mz[i] > 0) { mz.push(si ? r.mz[i] : r.mz[i] * k); at.push([si, i]); }
+        });
+        setTimeout(async () => {                      // a moment later: clicking through the list asks for the last one only
+          if (!alive || turn !== fragTurn || !annoCharts.includes(chart)) return;
+          try {
+            const a = await opts.fragments(b.smiles, b.adduct, mz, R.id.h.fragment_tol, R.id.h.fragment_ppm);
+            if (!alive || turn !== fragTurn) return;
+            if (a.reason) { say(a.reason); return; }
+            if (a.elements.join() !== mol.atoms.map((x) => x.el).join()) { say("Fragments cannot be shown on this drawing."); return; }
+            const peaks = [new Map(), new Map()];
+            a.peaks.forEach((f, n) => peaks[at[n][0]].set(at[n][1], f));
+            frag = { ion: a.ion, peaks };
+            const top = Array.from(peaks[0].values());
+            say(`Hover over a peak to see its fragment (${int(top.filter(Boolean).length)} of ${int(top.length)} measured peaks fit).`);
+          } catch (e) {
+            if (alive && turn === fragTurn) say(`The fragments could not be worked out: ${e.message}`);
+          }
+        }, 150);
+      };
       if (state.view) { chart.view = state.view; state.view = null; chart.draw(); }
       annoCharts.push(chart);
       out.push(specEl);
@@ -1251,7 +1327,10 @@
       const picEl = h("div.cmp-pic"), infoEl = h("div"), annBox = h("div"), recEl = h("div");
       const drawCand = () => {
         const b = state.hit != null ? R.hit(state.hit) : null, p = pair(state.hit);
-        picEl.replaceChildren(structure(b));
+        const pic = structure(b);
+        mol = pic.mol || null;
+        picEl.replaceChildren(pic, ...(opts.fragments ? [fragEl] : []));
+        askFragments(b);
         infoEl.replaceChildren(...(b ? [h("div.cmp-name", b.name),
           h("div.cmp-score.num", `${fixed(b.score, 3)}`, h("span.body-small.muted", ` ${method}${both ? (dn ? " · denoised" : " · raw") : ""} · ${int(b.nmatch)} peaks · candidate ${b.rank}`)),
           p ? h("div.body-small.muted.num", `${dn ? "Raw" : "Denoised"}: ${fixed(p.score, 3)} · ${int(p.nmatch)} peaks · candidate ${p.rank}`) : null,
