@@ -49,7 +49,8 @@ VARIANT_NOTE = " ".join(f"{k}={str(v).lower() if isinstance(v, bool) else v}" fo
 RESULT_FILES = ("aligned_feature_table.tsv", "aligned_feature_area.tsv", "aligned_feature_height.tsv", "filled_mask.tsv",
                 "saturated_mask.tsv",
                 "presence_mask.tsv", "params.json", "ms2_spectra.msp", "ms2_consensus.msp", "ms2_spectra_denoised.msp",
-                "ms2_consensus_denoised.msp", "ms2_map.tsv", "identifications.tsv", "feature_annotations.tsv")
+                "ms2_consensus_denoised.msp", "ms2_map.tsv", "identifications.tsv", "feature_annotations.tsv", "annotation_import.tsv",
+                "background_groups.tsv")
 CACHED_OUTPUTS = 3      # results folders whose bundles the server keeps in memory
 REFRESH_DELAY = 3.0     # s after the last annotation before report.html is rewritten (clicks come in bursts)
 RT_COLS = ("rt", "rt_min", "rt_max", "rt_sd")    # minutes in the tables; the GUI shows and exports seconds
@@ -700,6 +701,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._annotate(body)
             if url.path == "/api/results/note":
                 return self._note(body)
+            if url.path == "/api/results/import_notes":
+                return self._import_notes(body)
             if url.path == "/api/addons/install":
                 return self._addon(body, "install")
             if url.path == "/api/addons/remove":
@@ -1110,6 +1113,30 @@ class Handler(BaseHTTPRequestHandler):
             lock.release()
         self.app.refresh_later(out)
         self._json({"group_id": g, "notes": entry})
+
+    def _import_notes(self, body):
+        """annotations, comments and stars from an earlier run of the same data (carry.import_notes): {"path", "from": results
+        folder, "name"?: a notes file set aside there, "replace"?, "apply"?}. Without "from": the notes set aside in this
+        folder ({"sources"}); without apply: what would be imported"""
+        from ..carry import NotesError, import_notes, sources
+        out = self._output({"path": [body.get("path") or ""]})
+        if not body.get("from"):
+            return self._json({"sources": sources(out)})
+        name, apply = body.get("name"), bool(body.get("apply"))
+        if name is not None and not isinstance(name, str):
+            return self._error(400, "name must be text")
+        lock = self.app.folder_lock(out)
+        if not lock.acquire(timeout=30):
+            return self._error(409, "the results are busy (a search is running)")
+        try:
+            r = import_notes(out, self.app.resolve(body["from"]), name=name or None, replace=bool(body.get("replace")), apply=apply)
+        except NotesError as e:
+            return self._error(400, str(e))
+        finally:
+            lock.release()
+        if apply and r["n_imported"]:
+            self.app.refresh_later(out)
+        self._json(r)
 
     def _reveal(self, body):
         """open the folder in Finder / File Explorer / the desktop's file manager (the app runs on this computer)"""

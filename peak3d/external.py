@@ -334,7 +334,7 @@ def finish(files, args, table: pd.DataFrame, kernel: str, version: str, stage: d
 def run_external(files, args, raw_files: dict | None = None) -> None:
     """``peak3d external``: run the kernel on these mzML files (from --input; raw_files: {stem: .raw path} of the
     ones converted from Thermo .raw files), then finish() into --output"""
-    from .pipeline import check_library, log
+    from .pipeline import check_library, log, stamp_notes
     check_library(args)
     kernel = args.kernel
     st = kernel_status()[kernel]
@@ -349,6 +349,7 @@ def run_external(files, args, raw_files: dict | None = None) -> None:
     output.mkdir(parents=True, exist_ok=True)
     polarity = args.polarity or detect_polarity(files[0])
     stage = {}
+    stamp_notes(output)
     log(f"kernel: running {k['label']} {st['version']} on {len(files)} files ({polarity} mode)")
     tic = time.perf_counter()
     if kernel == "asari":

@@ -37,7 +37,7 @@
     cores: "CPU cores", min_score: "Minimum feature score", polarity: "Polarity", model: "Re-scoring model (optional)",
     keep_rejected: "Also write rejected candidates", set: "Picker overrides", ppm: "m/z tolerance (ppm)",
     rt_tol_max: "Maximum RT tolerance (min)", no_rt_correction: "RT correction", no_rt_tracking: "RT drift tracking", no_gap_fill: "Gap filling",
-    min_presence: "Minimum files per feature", holdout: "Held-out anchor check", quant: "Main table value",
+    min_presence: "Minimum files per feature", chance_p: "Background-ion check across files (p)", holdout: "Held-out anchor check", quant: "Main table value",
     no_keep_cache: "Keep the point-cloud cache", no_report: "Interactive report (report.html)",
     compounds: "Compound groups (adducts, fragments, isotopes)",
     library: "Spectral libraries (.msp or .pkl, optional)", similarity: "Similarity score", min_similarity: "Minimum similarity",
@@ -47,6 +47,7 @@
     cores: "Files are picked in parallel; each worker holds one file in memory (about 0.5–1.5 GB).",
     no_rt_correction: "Align the runs on their own most credible features before grouping.",
     no_rt_tracking: "Follow each run's drift over its whole length before its anchors are matched (off: one typical shift per run, as up to 1.2.4).",
+    chance_p: "Drops a feature whose peaks meet at its RT no more often than the scattered peaks of the same background ion do by chance (0 = off). background_groups.tsv lists what was dropped.",
     no_gap_fill: "Fill missing values from each file's chromatogram, and confirm real peaks there.",
     no_keep_cache: "Keeps .cache/ (about the size of the mzML files) for Show MS1, and so `peak3d align` can re-run alignment without re-picking.",
     compounds: "Joins the adducts, in-source fragments and isotopes of one compound on peak shape and intensity correlation. Slow and memory-hungry on large studies (about 25 GB for 200 files).",
@@ -517,6 +518,7 @@
           "-",
           { icon: "folder", label: reveal, run: () => post("/api/results/reveal", { path }).catch((e) => snack(e.message)) },
         ]),
+        h("button.icon-btn.state", { type: "button", title: "Import annotations from an earlier run of these data", "aria-label": "Import annotations", id: "import-notes", onclick: () => importNotes(path) }, icon("history")),
         h("button.icon-btn.state", { type: "button", title: "Open other results", "aria-label": "Open other results", onclick: () => browse("results", dirname(path), (p) => openResults(p)) }, icon("folder_open")));
     };
     addActions("height");
@@ -557,6 +559,69 @@
       S.viewer = P3.viewer.mount(holder, b, { tab: S.viewerTab, onTab: (t) => (S.viewerTab = t), exportTable, skip: S.skipBy[path] || [], onSkip, identify, annotate, note, ms1, eic, fragments, browseLibrary, methods: S.info.methods || {} });
     } catch (e) {
       holder.replaceChildren(h("div.page", h("div.banner.error", { style: { marginTop: "16px" } }, icon("error"), h("div", e.message))));
+    }
+  }
+
+  // ---------------------------------------------------------------- annotations of an earlier run
+  // the user's annotations, comments and stars from another results folder of the same data, or those set aside when this
+  // folder was processed again: choose, see what matches, import
+  async function importNotes(path) {
+    const dlg = document.getElementById("confirm");
+    const show = (title, body, actions) => {
+      dlg.replaceChildren(h("div.dialog-head", h("h2.headline-small", title)), h("div.dialog-body.padded", body), h("div.dialog-actions", actions));
+      if (!dlg.open) dlg.showModal();
+    };
+    const close = () => dlg.close();
+    const cancel = () => h("button.btn.text.state", { type: "button", onclick: close }, "Cancel");
+    const other = () => { close(); browse("results", dirname(path), (p) => preview({ from: p })); };
+    let sources = [];
+    try { sources = (await post("/api/results/import_notes", { path })).sources; } catch (e) { return snack(e.message); }
+    const usable = sources.filter((s) => s.usable);
+    if (!usable.length) return other();
+    show("Import annotations", [
+      h("p.body-medium.muted", "This folder was processed again. Your earlier annotations were set aside:"),
+      h("div.list", usable.map((s) => h("button.list-item.state", { type: "button", "data-notes": s.name, onclick: () => preview({ from: path, name: s.name }) }, icon("history"),
+        h("div.text", h("div.headline", `${int(s.n)} annotated feature${s.n === 1 ? "" : "s"}`), h("div.supporting", `set aside ${s.when}`)), icon("chevron_right"))))],
+      [cancel(), h("button.btn.tonal.state", { type: "button", onclick: other }, icon("folder_open"), "Other results folder")]);
+
+    async function preview(src) {
+      show("Import annotations", h("div.loading", P3.spinner(), h("span.body-medium", "Finding your annotated features in these results…")), [cancel()]);
+      let r;
+      try { r = await post("/api/results/import_notes", Object.assign({ path }, src)); }
+      catch (e) { return show("Nothing to import", h("p.body-medium.muted", e.message), [h("button.btn.filled.state", { type: "button", onclick: close }, "Close")]); }
+      if (!dlg.open) return;               // cancelled while it was looking
+      const line = (n, text) => (n ? h("li", h("b.num", int(n)), " " + text) : null);
+      const box = h("input", { type: "checkbox", id: "notes-replace" });
+      const left = r.rows.filter((x) => x.status !== "matched");
+      const what = (x) => `m/z ${x.mz == null ? "?" : x.mz.toFixed(4)}, ${x.rt_s == null ? "?" : x.rt_s.toFixed(1)} s${x.annotation ? " · " + x.annotation : ""}: ${x.status}`;
+      const n = r.n_imported;
+      const importBtn = h("button.btn.filled.state", { type: "button", disabled: n ? null : true, onclick: run }, `Import ${int(n)}`);
+      box.addEventListener("change", async () => {          // how many features change when yours here give way: ask, not guess
+        importBtn.disabled = true;
+        const on = box.checked;
+        let k = n;
+        try { if (on) k = (await post("/api/results/import_notes", Object.assign({ path, replace: true }, src))).n_imported; } catch (e) { return snack(e.message); }
+        if (box.checked !== on) return;
+        importBtn.disabled = !k;
+        importBtn.textContent = `Import ${int(k)}`;
+      });
+      show("Import annotations", [
+        h("p.body-medium.muted", `${int(r.n)} annotated features in ${r.source}. Each was looked up by its own peaks in the raw files.`),
+        h("ul.body-medium.notes-found", line(r.n_matched, "found here"), line(r.n_kept, `already ${r.n_kept === 1 ? "has a note" : "have notes"} here that will stay`),
+          line(r.n_merged, "were merged with another annotated feature here"),
+          line(r.n_not_reported, "no longer reported (removed as background, or below the presence rule)"),
+          line(r.n_unclear, "unclear: the files disagree, not imported"), line(r.n_not_found, "not found")),
+        left.length ? h("details.body-small", h("summary", `${int(left.length)} not imported`), h("ul.notes-left", left.slice(0, 200).map((x) => h("li", what(x))))) : null,
+        r.n_kept ? h("label.body-medium.notes-replace", box, " Replace them with the imported ones") : null], [cancel(), importBtn]);
+      async function run() {
+        importBtn.disabled = true;
+        try {
+          const d = await post("/api/results/import_notes", Object.assign({ path, apply: true, replace: box.checked }, src));
+          close();
+          snack(d.text);
+          if (S.page === "results" && S.resultsPath === path) go("results");
+        } catch (e) { close(); snack(e.message); }
+      }
     }
   }
 

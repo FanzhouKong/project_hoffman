@@ -180,3 +180,40 @@ def merge_complementary(gid, cons, file_idx, n_files, ppm_tol, rt_tol, g_sig):
     new = target[gid]
     uniq, dense = np.unique(new, return_inverse=True)
     return dense.astype(np.int32)
+
+
+CHANCE_SPAN = 20         # the ion's scattered picks are counted this many windows to either side of a group
+CHANCE_ROWS = 4          # ... and there must be this many groups of them, or their rate is not known
+CHANCE_SHARE = 0.2       # a group picked in more than this share of the files is a peak, not scatter
+
+
+def chance_p(mz, rt, n, n_files: int, ppm: float, window: float, spread=None) -> np.ndarray:
+    """Probability that a group's picks fell together by chance. An ion that never goes away is picked at a different
+    time in every file; those picks are spread over many groups of few files each, and some meet at one time by accident.
+    Per group: the picks of the same ion (within ppm) in other groups of at most CHANCE_SHARE x n_files files, within
+    CHANCE_SPAN windows either side, give the rate; p = Poisson probability of n or more picks in one window (the RT
+    range one group gathers; for a group whose own picks span more than that, ``spread``, that range) at that rate.
+    0 with fewer than CHANCE_ROWS such groups, 1 for a group with n = 0."""
+    from scipy.stats import poisson
+    mz, rt, n = np.asarray(mz, float), np.asarray(rt, float), np.asarray(n, np.int64)
+    p = np.zeros(len(mz))
+    p[n <= 0] = 1.0
+    few = np.flatnonzero((n > 0) & (n <= CHANCE_SHARE * n_files))
+    if len(few) <= CHANCE_ROWS or window <= 0:
+        return p
+    few = few[np.argsort(mz[few], kind="stable")]
+    m, t, k = mz[few], rt[few], n[few]
+    lo = np.searchsorted(m, m * (1 - ppm * 1e-6))
+    hi = np.searchsorted(m, m * (1 + ppm * 1e-6), side="right")
+    span = CHANCE_SPAN * window
+    wide = np.full(len(few), float(window)) if spread is None else np.maximum(window, np.asarray(spread, float)[few])
+    expect = np.zeros(len(few))
+    for i in range(len(few)):
+        if hi[i] - lo[i] <= CHANCE_ROWS:
+            continue
+        near = np.abs(t[lo[i]:hi[i]] - t[i]) <= span
+        if near.sum() > CHANCE_ROWS:             # the group itself is one of them
+            expect[i] = (k[lo[i]:hi[i]][near].sum() - k[i]) * wide[i] / (2.0 * span)
+    q = expect > 0
+    p[few[q]] = poisson.sf(k[q] - 1, expect[q])
+    return p

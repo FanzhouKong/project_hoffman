@@ -550,13 +550,13 @@ def test_server_guards(gui):
     assert c.req("/api/info", host="localhost:1")[0] == 200
     code, page, _ = c.req("/")
     assert code == 200 and b"t0ken" in page and b"/static/app.js" in page
-    assert b'id="variant"' in page and b">GLRSZWM</span>" in page and b"narrow_rule=local_median" in page
+    assert b'id="variant"' in page and b">GLRSZWMP</span>" in page and b"narrow_rule=local_median" in page
     assert b"sigma_sat=true" in page
     assert c.req("/static/app.js")[0] == 200 and c.req("/static/../server.py")[0] == 404
     assert c.req("/static/style.css")[2]["Content-Type"].startswith("text/css")
     code, info = c.json("/api/info")
     assert info["root"] == str(root.resolve()) and info["cpu_count"] >= 1
-    assert info["variant"] == "GLRSZWM" and info["variant_sets"]["min_scans_rule"] == "local"
+    assert info["variant"] == "GLRSZWMP" and info["variant_sets"]["min_scans_rule"] == "local"
     assert info["variant_sets"]["sigma_sat"] is True
     assert c.json("/api/ls?path=/")[0] == 403                               # outside --root
     assert c.req("/api/runs", {"input": str(root)}, token=False)[0] == 403
@@ -1022,6 +1022,23 @@ def test_identity_search_through_the_server(gui):
     assert c.req(f"/api/results/file?path={q}&name=identifications.tsv")[0] == 200
     full = bundle.unpack(bundle.build(out))[0]
     assert full["ids"]["n"] >= 1 and full["kernel"] == "peak3d"
+
+
+def test_import_notes_api(gui, tmp_path):
+    from peak3d import annotations as A
+    from peak3d.tests.test_carry import NOTES, OLD, _out
+    c, root, _ = gui
+    old, new = _out(root / "old", OLD), _out(root / "new", {g + 10: v for g, v in OLD.items()})
+    A._save_user(old, NOTES)
+    ask = lambda **k: c.json("/api/results/import_notes", {"path": str(new), **k})
+    assert ask() == (200, {"sources": []})
+    code, r = ask(**{"from": str(old)})
+    assert code == 200 and r["n_imported"] == 6 and not (new / A.USER_FILE).exists()
+    code, r = ask(**{"from": str(old), "apply": True})
+    assert code == 200 and set(A.load_user(new)) == {g + 10 for g in OLD} and "6 of 6" in r["text"]
+    code, r = ask(**{"from": str(new)})
+    assert code == 400 and "set aside" in r["error"]
+    assert ask(**{"from": str(root.parent)})[0] == 403                    # outside the allowed folder
 
 
 MORE = """NAME: Glucose (second library)

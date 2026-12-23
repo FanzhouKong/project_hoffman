@@ -42,11 +42,13 @@ MZ_SCAN_MIN_JUMPS = 3  # a file is corrected when this many scans jumped: a sign
 # the benchmark name of the Params defaults (manifest/peak3d_variants.tsv) and the switches that make it on top of the
 # base picker: G scan_gain, L link_da 2 mDa, R narrow_rule local_median, S min_scans_rule local, Z sigma_sat (the m/z
 # error model's saturation factor), W the two wide-view gates wide_background and plateau_edge, M scan_mz (the m/z
-# shift of scans whose mass axis jumped is taken out). The GUI shows it and params.json records it; rename it
+# shift of scans whose mass axis jumped is taken out), P persistent_mark (picks that are fluctuations of an ion that is
+# there all along are flagged, and go when no file holds an unflagged one). The GUI shows it and params.json records it; rename it
 # whenever a default change moves the picker's output
-VARIANT = "GLRSZWM"
+VARIANT = "GLRSZWMP"
 VARIANT_SETS = {"scan_gain": True, "link_da": 0.002, "narrow_rule": "local_median", "min_scans_rule": "local",
-                "sigma_sat": True, "wide_background": True, "plateau_edge": True, "scan_mz": True}
+                "sigma_sat": True, "wide_background": True, "plateau_edge": True, "scan_mz": True,
+                "persistent_mark": True}
 
 
 @dataclass
@@ -235,6 +237,11 @@ class Params:
                                     # (lower-quartile level) 2-6 widths out on both sides: a stretch of a continuous ion
     plateau_edge: bool = True       # reject a candidate whose ion continues at >= 0.9 x its apex on one side without
                                     # falling 20 % in between: the last piece of a plateau before it drops, not a peak
+    # persistent_mark: flag ("persistent") a pick on an ion that is there all along (features.persistent_ion) and that does
+    # not stand out from the ion's own scatter: a one-scan jump of a background ion or a piece of a jagged tail. The pick
+    # stays in the file's table (a real peak torn up by an unstable spray can look the same in one file); the study
+    # drops a group whose picks are all flagged, and --chance-p judges the others across files (pipeline.py)
+    persistent_mark: bool = True
     far_level_max: float = 0.5      # gate: reject when the ion's typical level 2-6 widths out on the cleaner side exceeds
                                     # this fraction of the apex (a bump on a tail or ridge; 1.0 = off)
     k_noise: float = 3.0

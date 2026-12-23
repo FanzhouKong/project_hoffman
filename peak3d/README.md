@@ -185,6 +185,25 @@ truth; counting confirmed peaks loses about 3 %. `presence_mask.tsv` holds, for 
 rule, 2 (detected), 1 (confirmed) or 0 per file, so any other rule can be applied afterwards;
 `n_confirmed` is in the aligned tables and `group_kept` in the per-file tables.
 
+**Fluctuations of ions that are always there.** A background ion or a long tail jumps from scan to scan, and a jump can
+look like a peak. Two checks remove such features; both compare a pick with the ion's own behaviour around it, not with
+the file's noise.
+
+1. *Within a file* (`persistent_mark`): the ion is present in at least 70 % of the scans on both sides, and either a
+   3-scan median takes away more than half of the rise a peak of that width would keep (a one-scan jump), or the ion holds
+   at least a tenth of the apex on both sides and the despiked rise is less than 3x the ion's own scan-to-scan scatter
+   at the level the peak stands on. The pick is flagged `persistent`, never deleted: unstable spray can tear up a real
+   peak in one file. A group is dropped when every one of its picks is flagged.
+2. *Across files* (`--chance-p`, default 0.01): a real compound returns at its RT, jumps fall anywhere. A group is
+   dropped when its unflagged picks meet no more often than the ion's other scattered picks within +/-20 windows predict
+   (Poisson probability above `--chance-p`). Needs at least four other sparse groups of the same ion, so it does nothing
+   in small studies.
+
+`background_groups.tsv` lists every dropped group with its reason. On by default (variant GLRSZWMP; `--set
+persistent_mark=false --chance-p 0` gives the 1.4.1 result). A cocoa HILIC study of 108 files went from 54,311 to 35,959
+features; on the benchmark runs 0.1 to 13 % of the features go and 353 of 49,218 known peaks (0.7 %), nearly all of
+them in the three large PR002464 studies (plasma recall there falls by 0.7 to 2.0 points).
+
 All parameters are estimated per file (scan spacing, peak width, intensity-dependent m/z error
 model, noise floor, intensity-dependent noise law); nothing is tuned per dataset.
 
@@ -213,6 +232,7 @@ Options: `--ppm 5`, `--rt-tol-max 0.25`, `--min-score 0.5`, `--min-presence 2`, 
 | `compounds.tsv` | one row per compound group: compound_id, base_group_id, mz_base, rt, n_members, n_kept, neutral_mass, members, roles, mz_members |
 | `compound_pairs.tsv` | every co-eluting pair tested: gid_a, gid_b, r_shape (EIC Pearson r over the shared files, height-weighted mean; median or pooled with `--compound-shape`), n_files_shape, r_int (log-height Pearson r across present files), n_files_int, relation (known adduct/13C difference), edge, mz_a, mz_b |
 | `presence_mask.tsv` | every group before the presence rule: 2 detected, 1 confirmed peak in the gap-filled chromatogram, 0 absent, per file |
+| `background_groups.tsv` | groups dropped as fluctuations of an ion that is always there: group_id, mz, rt, n_detected, n_unflagged, p_chance, reason (persistent, chance) |
 | `aligned_feature_area.tsv` | same layout with areas |
 | `filled_mask.tsv` | 1 where a value was gap-filled rather than detected |
 | `saturated_mask.tsv` | 1 where the peak detected in that file carries the flag `saturated` (a scan of it lies where the file's m/z error at least doubles through detector saturation, `sat_f` >= 2): height and area are too low |

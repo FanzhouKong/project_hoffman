@@ -24,7 +24,7 @@ from .features import COLUMNS, MZ_TEXT, build_features, precise_mz, write_featur
 from .estimate import (apply_scan_gains, estimate, parse_overrides, refit_after_gains, scan_gains, sigma_ppm,
                        variant_label)
 from .gapfill import fill_file
-from .grouping import consensus, group_features, merge_complementary
+from .grouping import chance_p, consensus, group_features, merge_complementary
 from .isomers import clip_windows, proven_pairs, territories
 from .compounds import cluster_compounds, group_iso_parent as _group_iso_parent, write_compounds
 from .io import Cloud, load_cloud
@@ -77,6 +77,8 @@ def _warm_jit():
     one = lambda v: np.array([v], np.int64)
     K.wide_view(cloud.off, cloud.mz, cloud.inten, np.array([300.0]), np.array([1.5e-3]), np.array([4.5e-3]),
                 one(100), one(95), one(105), one(5), one(15))
+    K.persistent_view(cloud.off, cloud.mz, cloud.inten, cloud.rt, np.array([300.0]), np.array([1.5e-3]), one(100),
+                      np.array([0.05]), 0.05, 0.0)
     from .gapfill import fill_file as _ff
     _ff(cloud, TableWarp.identity(cloud.rt), np.array([300.0]), np.array([0.5]), np.array([0.05]), 5.0)
     # the halogen check runs in spawned workers too: its kernels (window sums, the M-dropout scan with a floor, the
@@ -376,6 +378,8 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
                                    "scan_apex": df["scan_apex"].values.astype(np.int64),
                                    "sat": (df["flags"].fillna("").astype(str).str.contains("saturated").values
                                            if "flags" in df else np.zeros(len(df), bool)),
+                                   "persistent": (df["flags"].fillna("").astype(str).str.contains("persistent").values
+                                                  if "flags" in df else np.zeros(len(df), bool)),
                                    "sig": sigma_ppm(a_, b_, np.maximum(df["height"].values, 1e-9),
                                                     fp.get("sat_lg_top", 0.0), fp.get("sat_f") or [])}))
     A = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
@@ -488,6 +492,29 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
     keep_g = present >= need
     log(f"presence rule (>= {need} of {N} files, detected or confirmed): {int(keep_g.sum())} of {G} groups kept, "
         f"{int((~keep_g).sum())} dropped")
+    # fluctuations of ions that are there all along: a group whose picks all carry the flag "persistent" (written with
+    # persistent_mark) is dropped, and with --chance-p > 0 also one whose other picks meet no more often than the ion's
+    # scattered picks do by chance. A group that stays keeps all its picks, flagged or not
+    chance = float(getattr(args, "chance_p", 0.0) or 0.0)
+    marked = A["persistent"].values.astype(bool)
+    if marked.any() or chance > 0:
+        n_clear = np.bincount(gid[~marked], minlength=G)
+        first, last = np.full(G, np.inf), np.full(G, -np.inf)          # the RT range of each group's unflagged picks
+        np.minimum.at(first, gid[~marked], A["rt"].values[~marked])
+        np.maximum.at(last, gid[~marked], A["rt"].values[~marked])
+        p_ch = (chance_p(cons["mz"], cons["rt"], n_clear, N, res.ppm_tol, 2.0 * rt_tol, np.where(n_clear > 0, last - first, 0.0))
+                if chance > 0 else (n_clear == 0).astype(float))
+        by_mark = keep_g & (n_clear == 0)
+        by_chance = keep_g & ~by_mark & (p_ch > chance) & (chance > 0)
+        drop = by_mark | by_chance
+        write_tsv(pd.DataFrame({"group_id": np.arange(G), "mz": cons["mz"], "rt": cons["rt"],
+                                "n_detected": cons["n_detected"].astype(int), "n_unflagged": n_clear,
+                                "p_chance": p_ch, "reason": np.where(by_mark, "persistent", "chance")})[drop],
+                  output / "background_groups.tsv", "%.4g", text_formats=MZ_TEXT)
+        keep_g &= ~drop
+        stage_times["n_groups_persistent"], stage_times["n_groups_chance"] = int(by_mark.sum()), int(by_chance.sum())
+        log(f"background ions: {int(marked.sum())} of {len(A)} picks flagged persistent; {int(by_mark.sum())} groups hold only "
+            f"those, {int(by_chance.sum())} recur no more than by chance (p > {chance:g}): dropped, {int(keep_g.sum())} groups kept")
     # group-level isotope labels: the members' majority iso_offset (0 = monoisotopic or unknown) and charge
     def _mode(values, n_levels):
         counts = np.bincount(gid * n_levels + np.clip(values, 0, n_levels - 1), minlength=G * n_levels).reshape(G, n_levels)
@@ -669,6 +696,16 @@ def _reidentify(output: Path, stage: dict, cores: int = 1) -> None:
     ms2_and_identify(output, args, stage)
 
 
+def stamp_notes(output: Path) -> None:
+    """before the tables of an earlier run in this folder are replaced: note where the user's annotated features are, so
+    they can be found again in the new tables (carry.py). Never fails the run"""
+    from .carry import stamp
+    try:
+        stamp(output)
+    except Exception as e:
+        log(f"the positions of your annotated features could not be saved, so they cannot be imported later: {e!r}")
+
+
 def process(files, args, raw_files: dict | None = None):
     """the full run on these mzML files; raw_files: {stem: .raw path} of the ones converted from Thermo .raw files
     (recorded in params.json)"""
@@ -677,6 +714,7 @@ def process(files, args, raw_files: dict | None = None):
     output.mkdir(parents=True, exist_ok=True)
     cache_dir = Path(args.cache_dir) if args.cache_dir else output / ".cache"
     stage = {}
+    stamp_notes(output)
     tic = time.perf_counter()
     results = pick_files(files, output, args, cache_dir)
     stage["pick_s"] = round(time.perf_counter() - tic, 3)
@@ -704,6 +742,7 @@ def align_existing(args):
     if not cache_dir.exists():
         sys.exit(f"cache directory {cache_dir} not found (process keeps it unless run with --no-keep-cache)")
     stage = {}
+    stamp_notes(output)
     res, cons, stage = align_and_group(output, cache_dir, args, stage)
     try:
         from . import qc

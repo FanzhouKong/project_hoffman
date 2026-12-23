@@ -8,8 +8,8 @@ results are now read the same way) when that scores at least the search's min_sc
 A user can replace it with any other listed hit
 or mark the feature unknown (or confirm the library's hit), and add a comment and stars (red, blue, yellow) to any
 feature; all of it lives in user_annotations.json, keyed by group id, with a chosen hit's library fields copied
-in, so it outlasts a new search. feature_annotations.tsv holds, for every feature with MS2 or notes, the
-annotation in force and where it came from (library, user, or unknown set by the user), whether the user reviewed
+in, so it outlasts a new search; carry.py brings it over when the data are processed again.
+feature_annotations.tsv holds, for every feature with MS2 or notes, the annotation in force and where it came from (library, user, or unknown set by the user), whether the user reviewed
 it, the stars and the comment; the report and the exported tables use it."""
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ COLUMNS = ["group_id", "annotation", "source", "reviewed", "score", "spectrum", 
 TEXT = ("name", "precursor_type", "formula", "inchikey", "smiles", "spectrum")
 STARS = ("red", "blue", "yellow")       # three marks a user can give a feature, each for a rule of their own
 MAX_COMMENT = 4000
+PARTS = ("annotation", "comment", "stars")     # what a user can set; an entry with none of them is no note
 
 
 def load_user(output) -> dict[int, dict]:
@@ -40,14 +41,14 @@ def load_user(output) -> dict[int, dict]:
         d = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    if "features" in d:
-        return {int(k): v for k, v in d["features"].items()}
+    if "features" in d:         # "where" (carry.stamp: the feature's peaks, for a later import) stays in the file
+        return {int(k): {n: x for n, x in v.items() if n != "where"} for k, v in d["features"].items()}
     return {int(k): {"annotation": v} for k, v in (d.get("annotations") or {}).items()}
 
 
 def _save_user(output, notes: dict) -> None:
     p = Path(output) / USER_FILE
-    notes = {g: e for g, e in notes.items() if e}
+    notes = {g: e for g, e in notes.items() if any(e.get(k) for k in PARTS)}
     if not notes:
         p.unlink(missing_ok=True)
         return
@@ -147,7 +148,7 @@ def set_user(output, group_id: int, choice) -> dict | None:
     notes[g] = entry
     _save_user(output, notes)
     write_table(output)
-    return entry or None
+    return entry if any(entry.get(k) for k in PARTS) else None
 
 
 def set_note(output, group_id: int, comment: str | None = None, stars=None) -> dict | None:
@@ -175,7 +176,7 @@ def set_note(output, group_id: int, comment: str | None = None, stars=None) -> d
     notes[g] = entry
     _save_user(output, notes)
     write_table(output)
-    return entry or None
+    return entry if any(entry.get(k) for k in PARTS) else None
 
 
 def effective(output) -> pd.DataFrame:
@@ -236,7 +237,8 @@ def retire(output, keep_search: bool) -> None:
     if p.exists():
         old = output / f"user_annotations.{time.strftime('%Y%m%d-%H%M%S')}.json"
         p.replace(old)
-        log(f"groups rebuilt: your annotations were moved to {old.name} (their group ids no longer apply)")
+        log(f"groups rebuilt: your annotations were moved to {old.name}; bring them back with Import annotations in the "
+            f"app (Results), or: peak3d import-notes {output} --from {output}")
     gone = [n for n in SEARCH_FILES if (output / n).exists()]
     for n in gone:
         (output / n).unlink()

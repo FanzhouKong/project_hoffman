@@ -166,6 +166,29 @@ def wide_gate(cand: pd.DataFrame, P: Params) -> np.ndarray:
     return why
 
 
+PERSIST_OCC = 0.7        # the ion is in at least this share of the scans on both sides of the pick: it never goes away
+PERSIST_K = 3.0          # ... and the despiked peak rises less than this many times the ion's own scatter
+PERSIST_KEEP = 0.5       # ... or the despiking takes away more than this share of the rise a peak of its width would keep
+PERSIST_LEVEL = 0.1  # the rise is only weighed against an ion that holds this share of the apex on both sides: the
+                     # jitter of a trace far below the peak says nothing about the peak
+
+
+def persistent_ion(cand: pd.DataFrame, cloud: Cloud, P: Params) -> np.ndarray:
+    """True where the pick is a fluctuation of an ion that is there all along (Params.persistent_mark;
+    kernels.persistent_view), read within the tolerance around the pick's own m/z: a one-scan jump, or a rise the ion's
+    own scan-to-scan scatter at its background level explains. A pick on an ion that comes and goes is never marked"""
+    if len(cand) == 0:
+        return np.zeros(0, bool)
+    q_mz = cand["mz"].values.astype(np.float64)
+    q_tol = q_mz * np.maximum(3.0 * cand["sig_apex"].values + 1.0, RIDGE_MIN_PPM) * 1e-6
+    V = K.persistent_view(cloud.off, cloud.mz, cloud.inten, cloud.rt, q_mz, q_tol, cand["scan_apex"].values.astype(np.int64),
+                          cand["fwhm"].values.astype(np.float64), float(P.fwhm_med), PERSIST_OCC)
+    with np.errstate(invalid="ignore"):
+        weak = (V[:, K.PI_LEVEL] >= PERSIST_LEVEL) & (V[:, K.PI_RISE] < PERSIST_K * (V[:, K.PI_SCATTER] + P.floor))
+        spike = V[:, K.PI_KEEP] < PERSIST_KEEP * np.maximum(V[:, K.PI_WIDTH], 0.3)
+        return (V[:, K.PI_OCC] >= PERSIST_OCC) & (weak | spike)
+
+
 def ratios_from_levels(L: np.ndarray, height: np.ndarray) -> dict:
     """ridge / background / ripple ratios and far_level from side levels L (float64[n, 2, 6], SL_*)"""
     n = len(height)
@@ -383,6 +406,7 @@ def flag_strings(df: pd.DataFrame, P: Params) -> pd.Series:
         # a scan of the peak lies where the file's centroids are distorted by detector saturation (the m/z error at
         # least doubled): the top is clipped, so height and area are too low and not linear in the amount
         ("saturated", df["n_sat"].values > 0 if "n_sat" in df else False),
+        ("persistent", df["persistent"].values if "persistent" in df else False),
         ("lumpy", df["n_valleys"].values >= 2),
         ("cap", cap),
         ("nohalf", (kf & (K.KF_NOHALF_L | K.KF_NOHALF_R)) > 0),
@@ -519,6 +543,8 @@ def build_features(cloud: Cloud, b: Basins, min_score: float | None = None, keep
     cand["score_rule"] = rule_score(cand, P, iso_support)
     cand["score_model"] = np.nan
     cand["score"] = cand["score_rule"]
+    if P.persistent_mark:
+        cand["persistent"] = persistent_ion(cand, cloud, P)
     cand["flags"] = flag_strings(cand, P)
     keep = cand["score"].values >= thr
     feats = cand[keep].reset_index(drop=True)

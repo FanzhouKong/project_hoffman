@@ -14,7 +14,7 @@ This repository holds two things:
 Mosa is the app for `peak3d`: the same program, with a window and a browser interface.
 
 Download the file for your computer from the current release,
-[Mosa v1.4.1](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.4.1) (all releases:
+[Mosa v1.5.0](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.5.0) (all releases:
 [releases page](https://github.com/FanzhouKong/project_hoffman/releases)). Nothing else to install.
 
 | Computer | File | Start |
@@ -135,6 +135,7 @@ reuse the compiled code.
 | `aligned_feature_area.tsv` | the same table with peak areas |
 | `filled_mask.tsv` | 1 where a value was gap-filled rather than detected |
 | `saturated_mask.tsv` | 1 where the peak detected in that file is saturated: some of its scans are at the detector's ceiling, so its height and area are too low and not proportional to the amount (the feature also carries the flag `saturated` in `features/<file>.tsv`) |
+| `background_groups.tsv` | features removed because they are only fluctuations of a background ion or of a long tail (m/z, RT, files, reason) |
 | `isomer_pairs.tsv` | features at the same m/z proven to be different compounds (isomers): both picked as separate peaks in the same files, in a consistent order; each gap-fills only from its own side of `boundary` (min), so a missing isomer is not filled with its neighbour's peak |
 | `features/<file>.tsv` | every feature of each file, with shape, S/N and quality descriptors |
 | `rt_correction/` | per-file RT warps and a summary of the correction |
@@ -193,7 +194,19 @@ candidate's denoised spectrum and the raw one. In the app you can confirm
 it, pick another candidate or mark the feature unknown (the table's `reviewed` column says whether you did), write
 a comment, and give features red, blue or yellow stars to filter by. All of it is saved in `user_annotations.json`,
 kept apart from the search results, and used in the report and the exported tables (`reviewed`, `stars`,
-`comment` columns). `peak3d identify OUT --library LIB [LIB ...]` searches again without re-processing; your notes are
+`comment` columns).
+
+**Processing the same data again** (a newer Mosa, other settings) gives the features new numbers. *Import annotations* (the
+clock button in Results) brings your annotations, comments and stars over: choose the earlier results folder, or, when you
+processed into the same folder again, the notes Mosa set aside there. Each annotated feature is found by its own peaks in
+the raw files (same file, m/z and uncorrected retention time), so isomers keep their own notes and a different RT
+correction does not matter. You see what matches before anything is written; notes you already made in the new results stay
+unless you tick Replace. Features whose files disagree, or that the new run no longer reports, are listed and left out
+(`annotation_import.tsv`); the earlier folder is never changed. On the command line: `peak3d import-notes NEW --from OLD`
+(`--dry-run`, `--replace`). Notes from any earlier version can be imported from their own results folder; only notes set
+aside by a version up to 1.4.1 when a folder was overwritten cannot, as nothing recorded which features they were for.
+
+`peak3d identify OUT --library LIB [LIB ...]` searches again without re-processing; your notes are
 kept. In the app, the Identity search panel takes one library or several (Browse picks several at once); add
 another later and the search runs again, keeping the libraries already read in memory. Since 1.2.8 searching again
 with other settings takes about a third of the time: the search lists and writes its hits about twice as fast and
@@ -322,13 +335,17 @@ at least three scans jumped further than the picker follows an ion from scan to 
 then sit closer to their own m/z in those scans (`mz_scan_n`, `mz_scan_jumps`, `mz_scan_gain` in each file's
 `features/*.params.json`; `--set scan_mz=false` gives the earlier behaviour). A saturated peak now reports the m/z
 of its unsaturated flank scans (its top scans read 10 to 20 ppm high) and is marked: the flag `saturated` in the
-file's features table, `saturated_mask.tsv`, and `saturated_files` in the downloaded tables. The options you are most likely to need:
+file's features table, `saturated_mask.tsv`, and `saturated_files` in the downloaded tables. Features that are only
+jumps of a background ion or pieces of a jagged tail are removed: a pick is judged against the scatter of its own ion,
+and, in larger studies, by whether it returns at the same RT more often than chance (`background_groups.tsv` lists them;
+`--set persistent_mark=false --chance-p 0` gives the 1.4.1 result). The options you are most likely to need:
 
 | option | default | meaning |
 |---|---|---|
 | `--cores N` | 1 | files processed in parallel |
 | `--polarity pos\|neg` | none | keep one polarity (required for polarity-switching files) |
 | `--min-presence N` | 2 | keep a feature only if it is found in at least N files (1 = keep all) |
+| `--chance-p X` | 0.01 | drop a feature whose peaks meet at its RT no more often than the scattered peaks of the same ion do by chance (0 = off) |
 | `--quant height\|area` | height | value in `aligned_feature_table.tsv` (the other is written too) |
 | `--ppm X` | 5 | m/z tolerance for aligning runs |
 | `--no-rt-correction` | off | group runs on their native RT |

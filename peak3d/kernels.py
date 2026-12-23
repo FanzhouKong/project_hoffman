@@ -1157,6 +1157,136 @@ def wide_view(off, mz, inten, q_mz, tol_n, tol_w, s_apex, s_lo, s_hi, near, far)
     return out
 
 
+PI_OCC, PI_RISE, PI_SCATTER, PI_KEEP, PI_WIDTH, PI_LEVEL = 0, 1, 2, 3, 4, 5
+
+
+@njit(cache=True)
+def _prominence(x, k):
+    """height of x[k] above the higher of the two lowest points between it and the next higher value on each side"""
+    top = x[k]
+    j = k
+    lmin = top
+    while j > 0 and x[j - 1] <= top:
+        j -= 1
+        if x[j] < lmin:
+            lmin = x[j]
+    j = k
+    rmin = top
+    while j < len(x) - 1 and x[j + 1] <= top:
+        j += 1
+        if x[j] < rmin:
+            rmin = x[j]
+    return top - max(lmin, rmin)
+
+
+@njit(cache=True, parallel=True)
+def persistent_view(off, mz, inten, rt, q_mz, q_tol, s_apex, fwhm, fwhm_med, min_occ):
+    """Each query's ion around its apex (most intense centroid per scan within +/- q_tol, empty scans 0), for picks on
+    an ion that never goes away. Core = 1.5 widths either side of the apex (width = the query's FWHM between 1 and 2
+    file medians); the sides reach 6 median widths further, the whole window is 10 median widths either way.
+    Returns float64[n, 6] indexed by PI_*:
+    PI_OCC      share of scans holding the ion, on the side with fewer (a side with < 3 scans is not used; nan: none);
+                the other columns are only measured where this reaches min_occ
+    PI_RISE     prominence of the peak near the apex in the despiked trace (3-scan running median, then smoothed by half
+                a median width); 0 when no maximum is left there
+    PI_SCATTER  the ion's own scatter at the level the peak stands on: rms deviation of a scan from the median of itself
+                and its two neighbours, relative to the local level, outside the core, times the base of PI_RISE. An rms:
+                sparse jumps count (a median would not see them). The 3-scan median follows the flanks of a neighbouring
+                peak, and the base is not that neighbour's height, so half-resolved peaks are not each other's scatter
+    PI_KEEP     share of the apex's rise above the lower side that the 3-scan median keeps within one scan of it
+    PI_WIDTH    the same share for a Gaussian of the query's FWHM at this sampling
+    PI_LEVEL    the ion's median level on the lower side, as a share of the apex"""
+    n = len(q_mz)
+    S = len(off) - 1
+    out = np.full((n, 6), np.nan)
+    for i in prange(n):
+        a = s_apex[i]
+        s0 = a
+        while s0 > 0 and rt[s0 - 1] >= rt[a] - 10.0 * fwhm_med:
+            s0 -= 1
+        s1 = a + 1
+        while s1 < S and rt[s1] <= rt[a] + 10.0 * fwhm_med:
+            s1 += 1
+        m = s1 - s0
+        if m < 7:
+            continue
+        e = np.zeros(m, np.float64)
+        for s in range(s0, s1):
+            lo = off[s]
+            hi = off[s + 1]
+            v = q_mz[i] - q_tol[i]
+            while lo < hi:
+                mid = (lo + hi) >> 1
+                if mz[mid] < v:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            v2 = q_mz[i] + q_tol[i]
+            p = lo
+            while p < off[s + 1] and mz[p] <= v2:
+                if inten[p] > e[s - s0]:
+                    e[s - s0] = inten[p]
+                p += 1
+        t = rt[s0:s1] - rt[a]
+        c = a - s0
+        w = fwhm[i] if fwhm[i] == fwhm[i] else fwhm_med
+        core = 1.5 * max(fwhm_med, min(w, 2.0 * fwhm_med))
+        occ = np.nan
+        low = 0.0
+        n_side = 0
+        for side in range(2):
+            sel = (t < -core) & (t >= -core - 6.0 * fwhm_med) if side == 0 else (t > core) & (t <= core + 6.0 * fwhm_med)
+            x = e[sel]
+            if len(x) < 3:
+                continue
+            o = np.mean(x > 0)
+            lv = np.median(x)
+            if n_side == 0:
+                occ, low = o, lv
+            else:
+                occ, low = min(occ, o), min(low, lv)
+            n_side += 1
+        out[i, PI_OCC] = occ
+        if not occ >= min_occ:
+            continue
+        out[i, PI_LEVEL] = low / max(e[c], 1e-9)
+        m3 = e.copy()
+        for k in range(1, m - 1):
+            m3[k] = max(min(e[k - 1], e[k]), min(max(e[k - 1], e[k]), e[k + 1]))
+        top3 = 0.0
+        for k in range(max(1, c - 1), min(m - 2, c + 1) + 1):
+            top3 = max(top3, m3[k])
+        dt = np.median(np.diff(t))
+        out[i, PI_KEEP] = (top3 - low) / max(e[c] - low, 1e-9)
+        out[i, PI_WIDTH] = np.exp(-4.0 * np.log(2.0) * (dt / max(w, 1e-9)) ** 2)
+        acc = 0.0
+        cnt = 0
+        for k in range(1, m - 1):
+            if abs(t[k]) > core:
+                lv = (e[k - 1] + e[k] + e[k + 1]) / 3.0
+                if lv > 0:
+                    d = (e[k] - m3[k]) / lv
+                    acc += d * d / 0.784        # variance of that difference = 0.784 x the variance of one scan (white noise)
+                    cnt += 1
+        sd = max(1.0, 0.5 * fwhm_med / dt) / 2.3548200450309493
+        r = int(4.0 * sd + 0.5)
+        kern = np.exp(-0.5 * (np.arange(-r, r + 1) / sd) ** 2)
+        kern /= kern.sum()
+        es = np.zeros(m, np.float64)
+        for k in range(m):
+            for j in range(-r, r + 1):
+                es[k] += kern[j + r] * m3[min(max(k + j, 0), m - 1)]
+        h = max(1, int(round(0.5 * fwhm_med / dt)))
+        k0 = max(0, c - h)
+        for k in range(k0, min(m - 1, c + h) + 1):
+            if es[k] > es[k0]:
+                k0 = k
+        top = (k0 == 0 or es[k0] >= es[k0 - 1]) and (k0 == m - 1 or es[k0] >= es[k0 + 1])
+        out[i, PI_RISE] = _prominence(es, k0) if top else 0.0
+        out[i, PI_SCATTER] = np.sqrt(acc / cnt) * (es[k0] - out[i, PI_RISE]) if cnt >= 5 else 0.0
+    return out
+
+
 ES_TOP, ES_SCAN, ES_APEX, ES_PROM, ES_NOISE, ES_OWN = 0, 1, 2, 3, 4, 5
 OWN_MIN_POINTS = 10   # scans with signal needed to measure a trace's own noise (-1 below)
 

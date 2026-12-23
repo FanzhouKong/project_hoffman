@@ -78,6 +78,9 @@ def build_parser():
         p.add_argument("--min-presence", type=_positive(int), default=2,
                        help="a group must be detected, or confirmed by a peak in its gap-filled chromatogram, in at least "
                             "this many files (capped at the number of files; 1 = off; default 2)")
+        p.add_argument("--chance-p", type=_unit, default=0.01,
+                       help="drop a group whose picks meet at its RT no more often than the scattered picks of the same ion "
+                            "do by chance: Poisson probability above this (default 0.01; 0 = off)")
         p.add_argument("--no-isomer-fill", action="store_true",
                        help="gap-fill isomer groups like any other: by default two groups at the same m/z proven to be "
                             "different compounds (picked as separate peaks in the same injections) gap-fill only from "
@@ -179,6 +182,17 @@ def build_parser():
     identify_opts(p, required=True)
     p.add_argument("--cores", type=_positive(int), default=1,
                    help="worker processes for denoising the MS2 spectra of an output made before the denoising (default 1)")
+
+    p = sub.add_parser("import-notes", help="carry your annotations, comments and stars from an earlier run of the same data "
+                                             "over to this one")
+    p.add_argument("output", type=Path, help="the results folder that receives them")
+    p.add_argument("--from", dest="source", type=Path, required=True,
+                   help="the earlier results folder; or a results folder that was processed again, OUTPUT itself included "
+                        "(the notes set aside then, user_annotations.<time>.json)")
+    p.add_argument("--replace", action="store_true",
+                   help="an imported annotation, comment or set of stars replaces the one a feature already has here (default: "
+                        "yours here stays)")
+    p.add_argument("--dry-run", action="store_true", help="only say what would be imported")
 
     p = sub.add_parser("external", help="run asari or MassCube instead of the peak3d picker (same output layout)")
     p.add_argument("--kernel", choices=["asari", "masscube"], required=True)
@@ -331,6 +345,17 @@ def main(argv=None):
         if refresh_ids(args.output):            # report.html shows the new hits (its chromatograms are kept)
             print("[peak3d] report.html updated", flush=True)
         print(f"[peak3d] done in {time.perf_counter() - t0:.1f} s", flush=True)
+        return
+    if args.cmd == "import-notes":
+        from .carry import NotesError, import_notes
+        try:
+            r = import_notes(args.output, args.source, replace=args.replace, apply=not args.dry_run)
+        except NotesError as e:
+            sys.exit(str(e))
+        print("[peak3d] " + r["text"], flush=True)
+        if not args.dry_run and r["n_imported"]:
+            from .web.report import refresh_ids
+            refresh_ids(args.output)
         return
     if args.cmd == "convert":
         return _convert_command(args)
