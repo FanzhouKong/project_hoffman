@@ -20,9 +20,9 @@ import pandas as pd
 
 from . import __version__
 from .align import AlignParams, AlignResult, FileAlignment, align_run, anchors_table, summary_table
+from .api import pick_prepared, prepare
 from .features import COLUMNS, MZ_TEXT, build_features, precise_mz, write_features
-from .estimate import (apply_scan_gains, estimate, parse_overrides, refit_after_gains, scan_gains, sigma_ppm,
-                       variant_label)
+from .estimate import parse_overrides, sigma_ppm, variant_label
 from .gapfill import fill_file
 from .grouping import chance_p, consensus, group_features, merge_complementary
 from .isomers import clip_windows, proven_pairs, territories
@@ -121,32 +121,19 @@ def _pick_one(job):
     stem = cloud.name
     if spectra:
         save_ms2(from_collected(spectra, cloud.polarity), Path(ms2_dir) / f"{stem}.npz")
+    P, tp = prepare(cloud, overrides)
+    t.update(tp)
     tic = time.perf_counter()
-    P = estimate(cloud, overrides=overrides)     # with scan_mz: the scans' m/z shifts are taken out of the cloud here
-    t["estimate"] = time.perf_counter() - tic
-    if P.scan_gain:
-        # correct the scan-wide gain before anything else, then refit what it changes (floor, noise law) on the
-        # corrected cloud; the cache holds the corrected cloud, so gap filling and alignment see the same intensities
-        tic = time.perf_counter()
-        g, g_sd, g_n = scan_gains(cloud, P)
-        apply_scan_gains(cloud, g)
-        P = refit_after_gains(cloud, P)
-        P.gain_sd, P.n_gain_scans = g_sd, g_n
-        t["scan_gain"] = time.perf_counter() - tic
-    tic = time.perf_counter()
-    cloud.save_npz(Path(cache_dir) / f"{stem}.npz")
+    cloud.save_npz(Path(cache_dir) / f"{stem}.npz")      # after prepare: the cache holds the corrected cloud
     t["cache"] = time.perf_counter() - tic
-    tic = time.perf_counter()
-    b = pick_cloud(cloud, P)
-    t.update({f"pick_{k}": v for k, v in b.timings.items()})
-    t["pick"] = time.perf_counter() - tic
-    tic = time.perf_counter()
-    feats, rej = build_features(cloud, b, min_score, keep_rejected)
+    b, feats, rej, tk = pick_prepared(cloud, P, min_score, keep_rejected)
+    t.update(tk)
     model = _load_model(model_path)
     if model is not None:
+        tic = time.perf_counter()
         feats = _apply_model(feats, model)
         feats = feats[feats["score"] >= min_score].reset_index(drop=True)
-    t["features"] = time.perf_counter() - tic
+        t["features"] += time.perf_counter() - tic
     write_features(feats, Path(features_dir) / f"{stem}.tsv")
     if rej is not None:
         write_tsv(rej, Path(features_dir) / f"{stem}.rejected.tsv", "%.6g", text_formats=MZ_TEXT)

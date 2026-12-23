@@ -61,7 +61,8 @@ def test_pick_one_estimates_each_file_once(tmp_path, monkeypatch):
     cloud.name = "S0"
     write_mzml(cloud, tmp_path / "S0.mzML")
     calls = {"estimate": 0, "gains": 0}
-    est, gains = pipeline.estimate, pipeline.apply_scan_gains
+    from peak3d import api          # _pick_one estimates and corrects through api.prepare
+    est, gains = api.estimate, api.apply_scan_gains
 
     def count_est(*a, **k):
         calls["estimate"] += 1
@@ -70,8 +71,8 @@ def test_pick_one_estimates_each_file_once(tmp_path, monkeypatch):
     def count_gains(*a, **k):
         calls["gains"] += 1
         return gains(*a, **k)
-    monkeypatch.setattr(pipeline, "estimate", count_est)
-    monkeypatch.setattr(pipeline, "apply_scan_gains", count_gains)
+    monkeypatch.setattr(api, "estimate", count_est)
+    monkeypatch.setattr(api, "apply_scan_gains", count_gains)
     for d in ("features", "cache", "ms2"):
         (tmp_path / d).mkdir()
     pipeline._pick_one((str(tmp_path / "S0.mzML"), str(tmp_path / "features"), str(tmp_path / "cache"), None, False,
