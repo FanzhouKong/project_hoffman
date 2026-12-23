@@ -14,8 +14,8 @@ import pandas as pd
 
 from .anchors import _clusters, _isolated, select_anchors
 from .grouping import group_features
-from .warp import (MIN_SLOPE, FitDiag, TableWarp, _merge_close_knots, _pairs, coarse_mz_offset, coarse_shift, fit_warp,
-                   mad, match_anchors, weighted_median)
+from .warp import (ANCHORS_PER_KNOT, MIN_SLOPE, FitDiag, TableWarp, _merge_close_knots, _pairs, coarse_mz_offset,
+                   coarse_shift, fit_warp, mad, match_anchors, weighted_median)
 
 
 CONSENSUS_MIN_FILES = 3    # a consensus anchor group must be present in at least this many files
@@ -35,6 +35,14 @@ DRIFT_MIN_ON = 10          # a bin places the path only when this many of its fe
 DRIFT_DOMINANT = 2.0       # ... and their share is this many times that of any other shift
 DRIFT_MAX_SLOPE = 0.5      # between bins the shift changes by at most this share of the time elapsed
 DRIFT_STIFF = 0.1          # share of a bin's features a change of one tolerance between neighbouring bins must win
+# choosing how flexible each file's warp is (_choose_warps)
+FLEX_PER_KNOT = 4          # the flexible warp: one knot per this many anchors (instead of ANCHORS_PER_KNOT)
+FLEX_FROM = 1.0 / 60       # a tracked drift is tried from this far (min; >= 2 scans) off the file's one shift
+FLEX_Z = 3.0               # a more flexible warp must bring the held-out features closer by this many standard errors,
+                           # over the run or in one stretch of it
+FLEX_LOSS = 1.0            # ... and may move no stretch away by as many standard errors and more than this many scans
+FLEX_SHARE = 0.1           # held-out compounds: found in at least this share of the files (and >= 3)
+FLEX_ROUNDS = 2            # choose, refine the target with the chosen warps, choose again
 WARN_FLAGS = ("few_anchors_matched", "rt_residual_high")   # shown first in FileAlignment.flag, so the report marks the file
 
 
@@ -48,6 +56,8 @@ class AlignParams:
     gate: bool = True          # do-no-harm: scale each warp down where held-out features do not support it
     track: bool = True         # follow each file's drift along its run on every credible feature before anchors
                                # are matched (False: around one typical shift per file, as up to 1.2.4)
+    flexible: bool = True      # per file, take a tracked drift or a curve with more bends where the held-out features show
+                               # that it brings the file closer to the others (False: one stiffness, as up to 1.5.0)
     # m/z: the five below are on by default since 2026-10-31 (judged on the PR002464 m/z error test: 25 injections
     # whose calibration jumps mid-run; no change on the 12 clean benchmark datasets); all off = one offset per file
     mz_dynamic: bool = True    # each file's m/z offset as a curve over its run time (running median over its
@@ -88,6 +98,8 @@ class FileAlignment:
     gate: dict | None = None       # do-no-harm step: validation count, segment nodes and factors, |dev| before/after
     warp_fit: TableWarp | None = None   # the anchor fit before the do-no-harm step (None = applied as fitted)
     pre: TableWarp | None = None        # the tracked drift (native -> medoid axis) the anchors are matched and fitted on
+    per_knot: int = ANCHORS_PER_KNOT    # matched anchors per knot of its warp
+    path: TableWarp | None = None       # a tracked drift that is only tried (_choose_warps)
     drift: dict | None = None           # drift tracking: bin nodes, shifts, support, which bins placed the path
     match_ratio: float = float("nan")   # anchors matched / the median file's (not the medoid)
     mz_coarse_curve: np.ndarray | None = None   # mz_dynamic: the coarse offset per scan of the native grid
@@ -496,7 +508,7 @@ def _fit_file(fa: FileAlignment, feats: pd.DataFrame, grid, tgt_mz, tgt_rt, P: A
     i, j = match_anchors(mz_f, rt_f, tgt_mz, tgt_rt, P.ppm, delta, W_fine)
     x, y = rt_f[i], tgt_rt[j]
     w0 = fa.anchor_w[i] if len(fa.anchor_w) == len(a) else None
-    warp, diag = fit_warp(x, y, fa.pre.corr if fa.pre is not None else grid, dt, w0=w0)
+    warp, diag = fit_warp(x, y, fa.pre.corr if fa.pre is not None else grid, dt, w0=w0, per_knot=fa.per_knot)
     if fa.pre is not None:       # fitted on the tracked axis: the warp of the native grid is the two in a row
         warp = TableWarp(np.asarray(grid, dtype=np.float64), warp.corr)
         diag.knot_x = [float(v) for v in fa.pre.inverse(np.asarray(diag.knot_x))] if diag.knot_x else diag.knot_x
@@ -529,7 +541,7 @@ def _fit_file(fa: FileAlignment, feats: pd.DataFrame, grid, tgt_mz, tgt_rt, P: A
     return fa
 
 
-def _holdout(fa: FileAlignment, grid):
+def _holdout(fa: FileAlignment, grid, per_knot: int = ANCHORS_PER_KNOT):
     m = fa.matched
     if m is None or len(m) < 16:
         return None
@@ -541,7 +553,7 @@ def _holdout(fa: FileAlignment, grid):
     xn = x
     if fa.pre is not None:       # as in _fit_file: fitted on the tracked axis
         x, grid = fa.pre.forward(x), fa.pre.corr
-    w, d = fit_warp(x[even], y[even], grid, dt, w0=w0)
+    w, d = fit_warp(x[even], y[even], grid, dt, w0=w0, per_knot=per_knot)
     r_out = y[odd] - w.forward(x[odd])
     r_in = y[even] - w.forward(x[even])
     r_none = y[odd] - xn[odd]
@@ -566,11 +578,11 @@ def _loo_median(gid, u):
     return out
 
 
-def _validation_set(files, features, stems, P: AlignParams, dt_med):
+def _validation_set(files, features, stems, P: AlignParams, dt_med, share: float = 0.5):
     """Held-out correspondences for the do-no-harm step: every non-anchor monoisotopic feature
     (S/N >= 3, >= 4 scans) with no other feature of its m/z (2 x ppm) within 2 W in its own file,
     grouped across files on the corrected axis within W (unambiguous by construction). Groups in at
-    least as many files as the external checks require (all of 2-3 files, else half and >= 3).
+    least as many files as the external checks require (all of 2-3 files, else share, half, and >= 3).
     Returns stem -> (native rt, group id) of its members."""
     N = len(stems)
     W = max(0.1, 6 * dt_med)
@@ -590,7 +602,7 @@ def _validation_set(files, features, stems, P: AlignParams, dt_med):
         return {}
     u = V["u"].values
     gid, cons = group_features(V["mz"].values, u, u, u, V["h"].values, V["file"].values, N, P.ppm, W)
-    need = N if N <= 3 else max(3, int(np.ceil(0.5 * N)))
+    need = N if N <= 3 else max(3, int(np.ceil(share * N)))
     keep = np.asarray(cons["n_detected"])[gid] >= max(need, 2)
     V, gid = V[keep], gid[keep]
     return {s: (V["x"].values[V["file"].values == k], gid[V["file"].values == k]) for k, s in enumerate(stems)}
@@ -686,6 +698,71 @@ def _do_no_harm(files, features, stems, medoid, P: AlignParams, dt_med, n_rounds
                            dev_gated_s=60 * float(np.mean(np.abs(d + lam_x * sh))))
         for s, w in new.items():
             files[s].warp, files[s].warp_fit = w, full[s]
+
+
+def _choose_warps(files, features, scan_rt, stems, medoid, tgt_mz, tgt_rt, P: AlignParams, dt_med) -> list:
+    """How flexible may each file's warp be? The stiff warp (one knot per ANCHORS_PER_KNOT anchors, around one shift)
+    is right for a run that drifts slowly and safe where anchors are few, but it cannot follow a shift that lasts one
+    minute of the run: the anchors there agree with each other, yet are rejected as outliers of the curve. A flexible
+    warp for every file follows scatter instead. So each file is fitted both ways, along its tracked drift, with more
+    knots, and with both, and the warps are compared on compounds that are not anchors (_validation_set, in at least
+    FLEX_SHARE of the files): |corrected RT - median of the other files|, one vote per group of co-eluting features
+    (one compound's ions, or compounds that moved together). A more flexible warp replaces the current one only when
+    it brings these features closer by FLEX_Z standard errors, over the run or in one stretch of it (up to GATE_MAX_SEG
+    stretches of equal numbers of compounds: a shift of one minute is lost in the average of the run), brings them closer
+    on average, and no stretch goes FLEX_Z the other way by more than FLEX_LOSS scans (an apex is not known better than
+    that); of several, the closest. Returns the files whose warp changed."""
+    val = _validation_set(files, features, stems, P, dt_med, FLEX_SHARE)
+    if not val:
+        return []
+    gids = np.concatenate([val[s][1] for s in stems])
+    if not len(gids):
+        return []
+    us = np.concatenate([files[s].warp.forward(val[s][0]) for s in stems])
+    ref = _loo_median(gids, us)
+    if len(stems) <= 3:                       # as in _do_no_harm: the median of two others is their mean
+        med_u = np.full(int(gids.max()) + 1, np.nan)
+        med_u[val[medoid][1]] = val[medoid][0]
+        ref = np.where(np.isfinite(med_u[gids]), med_u[gids], ref)
+    off = np.cumsum([0] + [len(val[s][0]) for s in stems])
+    changed = []
+    for k, s in enumerate(stems):
+        fa, x, y = files[s], val[s][0], ref[off[k]:off[k + 1]]
+        if s == medoid or len(x) < 2 * GATE_MIN_SEG:
+            continue
+        o = np.argsort(x, kind="stable")
+        x, y = x[o], y[o]
+        cid = _clusters(x, 0.25 * float(np.median((features[s]["rt_max"] - features[s]["rt_min"]).values)))
+        n_c = np.bincount(cid)
+        seg = np.minimum(np.arange(len(n_c)) * max(1, min(GATE_MAX_SEG, len(x) // (2 * GATE_MIN_SEG))) // len(n_c), GATE_MAX_SEG - 1)
+        dev = lambda w: np.bincount(cid, np.abs(w.forward(x) - y)) / n_c      # per group of co-eluting features
+
+        def z(gain):
+            sd = float(np.std(gain, ddof=1)) if len(gain) > 1 else 0.0
+            return float(gain.mean() / (sd / np.sqrt(len(gain)))) if sd > 0 else 0.0
+        now = dev(fa.warp)
+        best, best_dev = None, float(now.mean())
+        paths = [fa.pre] + ([fa.path] if fa.pre is None and fa.path is not None else [])
+        for pre in paths:
+            for per_knot in (ANCHORS_PER_KNOT, FLEX_PER_KNOT):
+                if pre is fa.pre and per_knot == fa.per_knot:
+                    continue                                                  # the current one
+                c = FileAlignment(stem=s, warp=fa.warp, dt=fa.dt, span=fa.span, anchor_idx=fa.anchor_idx, anchor_w=fa.anchor_w,
+                                  mz_coarse_ppm=fa.mz_coarse_ppm, mz_coarse_curve=fa.mz_coarse_curve, pre=pre, per_knot=per_knot)
+                _fit_file(c, features[s], scan_rt[s], tgt_mz, tgt_rt, P)
+                d = dev(c.warp)
+                gain = now - d
+                by_seg = [z(gain[seg == q]) for q in np.unique(seg)]
+                worse = any(b <= -FLEX_Z and -gain[seg == q].mean() > FLEX_LOSS * fa.dt for q, b in zip(np.unique(seg), by_seg))
+                if d.mean() < best_dev and max([z(gain)] + by_seg) >= FLEX_Z and not worse:
+                    best, best_dev = c, float(d.mean())
+        if best is not None:
+            fa.pre, fa.per_knot = best.pre, best.per_knot
+            fa.warp, fa.diag, fa.matched, fa.anchor_w_matched = best.warp, best.diag, best.matched, best.anchor_w_matched
+            fa.mz_offset_ppm, fa.mz_curve = best.mz_offset_ppm, best.mz_curve
+            fa.flags = [f for f in fa.flags if f != "no_coarse_mode"] + [f for f in best.flags if f not in fa.flags or f == "no_coarse_mode"]
+            changed.append(s)
+    return changed
 
 
 def flag_rt_residual(files, stems, medoid, dt_med) -> list:
@@ -800,18 +877,13 @@ def align_run(features: dict, scan_rt: dict, P: AlignParams | None = None) -> Al
                 fa.pre = pre
                 fa.flags.append("rt_drift_tracked")
                 wide.append(s)
+            elif P.flexible and off > max(FLEX_FROM, 2 * fa.dt):
+                fa.path = pre
         if wide:
             notes.append(f"rt drift tracked: {len(wide)} file(s) with a stretch of the run farther from the file's "
                          f"typical shift than the anchor window; their anchors are matched along the tracked drift")
-    n_done = 0
-    prev = {s: files[s].warp.corr.copy() for s in stems}
-    for it in range(P.n_iter):
-        for s in stems:
-            if s == medoid:
-                continue
-            _fit_file(files[s], features[s], scan_rt[s], tgt_mz, tgt_rt, P)
-        n_done = it + 1
-        # consensus target from all anchors on the corrected axis
+    def consensus_target(tgt_mz, tgt_rt):
+        """the target from all files' anchors on the corrected axis (the previous one when too few agree)"""
         parts = []
         for k, s in enumerate(stems):
             fa = files[s]
@@ -835,12 +907,41 @@ def align_run(features: dict, scan_rt: dict, P: AlignParams | None = None) -> Al
         need = min(N, max(CONSENSUS_MIN_FILES, int(np.ceil(0.2 * N))))
         keep = cons["n_detected"] >= need
         if keep.sum() >= 10:
-            tgt_mz, tgt_rt = cons["mz"][keep], cons["rt"][keep]
+            return cons["mz"][keep], cons["rt"][keep]
+        return tgt_mz, tgt_rt
+
+    n_done = 0
+    prev = {s: files[s].warp.corr.copy() for s in stems}
+    for it in range(P.n_iter):
+        for s in stems:
+            if s == medoid:
+                continue
+            _fit_file(files[s], features[s], scan_rt[s], tgt_mz, tgt_rt, P)
+        n_done = it + 1
+        tgt_mz, tgt_rt = consensus_target(tgt_mz, tgt_rt)
         # convergence
         moves = [float(np.median(np.abs(files[s].warp.corr - prev[s]))) for s in stems if s != medoid]
         prev = {s: files[s].warp.corr.copy() for s in stems}
         if moves and max(moves) < 0.1 * dt_med and it > 0:
             break
+    if P.flexible:
+        for _ in range(FLEX_ROUNDS):
+            if not _choose_warps(files, features, scan_rt, stems, medoid, tgt_mz, tgt_rt, P, dt_med):
+                break
+            tgt_mz, tgt_rt = consensus_target(tgt_mz, tgt_rt)
+            for s in stems:
+                if s != medoid:
+                    _fit_file(files[s], features[s], scan_rt[s], tgt_mz, tgt_rt, P)
+        n_path = sum(files[s].pre is not None and "rt_drift_tracked" not in files[s].flags for s in stems)
+        n_knot = sum(files[s].per_knot == FLEX_PER_KNOT for s in stems)
+        for s in stems:
+            if files[s].pre is not None and "rt_drift_tracked" not in files[s].flags:
+                files[s].flags.append("rt_drift_tracked")
+            if files[s].per_knot == FLEX_PER_KNOT:
+                files[s].flags.append("rt_flexible")
+        if n_path or n_knot:
+            notes.append(f"rt correction made more flexible where the held-out features ask for it: {n_path} file(s) along "
+                         f"their tracked drift, {n_knot} with more bends")
 
     res = np.concatenate([files[s].diag.residual[files[s].diag.inlier] for s in stems
                           if files[s].diag.residual is not None and files[s].diag.inlier is not None]) \
@@ -879,7 +980,7 @@ def align_run(features: dict, scan_rt: dict, P: AlignParams | None = None) -> Al
     if P.holdout:
         for s in stems:
             if s != medoid:
-                files[s].holdout = _holdout(files[s], scan_rt[s])
+                files[s].holdout = _holdout(files[s], scan_rt[s], files[s].per_knot)
     return AlignResult(files, medoid, False, ppm_tol, rt_tol, dt_med, 60 * pooled, n_done, notes)
 
 

@@ -457,10 +457,15 @@ def test_gate_removes_unsupported_extrapolation_before_the_first_anchor():
     assert g["lam"][0] < 0.2 and g["lam"][-1] > 0.8 and g["dev_gated_s"] <= g["dev_native_s"]
     s = summary_table(on)
     assert {"gate_n_val", "gate_lambda_min", "gate_dev_applied_s"} <= set(s.columns)
-    # a 2.4 s drift is within the anchor window: such a file is not put on a tracked path, and the result is the same
-    default = align_run({k: f.copy() for k, f in feats.items()}, grids, AlignParams())
-    assert default.files["b"].pre is None and "rt_drift_tracked" not in default.files["b"].flags
-    assert np.array_equal(default.files["b"].warp.corr, on.files["b"].warp.corr)
+    # one stiffness for every file: a 2.4 s drift is within the anchor window, so the file is not put on a tracked path
+    run = lambda **k: align_run({s: f.copy() for s, f in feats.items()}, grids, AlignParams(**k))
+    stiff = run(flexible=False)
+    assert stiff.files["b"].pre is None and "rt_drift_tracked" not in stiff.files["b"].flags
+    assert np.array_equal(stiff.files["b"].warp.corr, run(flexible=False, track=False).files["b"].warp.corr)
+    # the default takes the path here, since the features that are not anchors ask for it: both parts of the run right
+    default = run()
+    assert default.files["b"].pre is not None and "rt_drift_tracked" in default.files["b"].flags
+    assert _pair_gap(default, feats, "a", "b", ns, early) < DT and _pair_gap(default, feats, "a", "b", ns, late) < DT
 
 
 def test_gate_shrinks_a_drift_only_the_anchors_have():
@@ -673,3 +678,37 @@ def test_rt_residual_high_flags_compound_specific_shifts():
     assert summary_table(res).set_index("file").loc["bad", "flag"].startswith("rt_residual_high")
     off = align_run({k: f.copy() for k, f in feats.items()}, {k: GRID for k in W}, AlignParams(gate=False))
     assert not any("rt_residual_high" in fa.flags for fa in off.files.values())
+
+
+def _local_bump_files(n=700, n_alone=150, bump=5.0 / 60, seed=5):
+    """five files on one scale but for b, whose compounds between 2.0 and 3.0 min come up to 5 s late (nothing before,
+    nothing after): the cocoa run of 2026-12-23. Only n_alone of the ions have their m/z to themselves (the anchors: a
+    handful in that minute); every other ion has an isomer 0.35 min later, so it can never be an anchor"""
+    alone, pairs = _truth(n_alone, seed=seed), _truth(n, seed=seed + 1)
+    there = np.flatnonzero((alone["rt"] > 1.9) & (alone["rt"] < 3.1))
+    alone = alone.drop(index=there[5:])
+    twin = pairs.assign(rt=pairs["rt"] + 0.35)
+    truth = pd.concat([alone, pairs, twin[twin["rt"] < T - 0.3]], ignore_index=True)
+    W = {k: (lambda t: t) for k in "acde"}
+    W["b"] = lambda t: t + bump * np.interp(t, [2.0, 2.3, 2.7, 3.0], [0.0, 1.0, 1.0, 0.0])
+    feats = {k: _file(truth, W[k], seed=i) for i, k in enumerate(sorted(W))}
+    return truth, feats, {k: GRID for k in W}
+
+
+def test_a_shift_of_one_minute_of_the_run_is_followed():
+    """a file late by 5 s in one minute of its run only. One bend of the curve per 12 anchors cannot follow it, and the
+    few anchors there, though they agree, are rejected as outliers (up to 1.5.0: one compound in two rows)"""
+    truth, feats, grids = _local_bump_files()
+    rt = truth["rt"].values
+    top, away = np.flatnonzero((rt > 2.35) & (rt < 2.65)), np.flatnonzero((rt < 1.8) | (rt > 3.2))
+    run = lambda **k: align_run({s: f.copy() for s, f in feats.items()}, grids, AlignParams(**k))
+    old, new = run(flexible=False), run()
+    assert old.medoid == new.medoid != "b"
+    m = new.medoid
+    assert _gap(old, feats, m, "b", top) > 3 / 60
+    assert _gap(new, feats, m, "b", top) < 1 / 60
+    assert _gap(new, feats, m, "b", away) < DT
+    assert {"rt_drift_tracked", "rt_flexible"} & set(new.files["b"].flags) and new.files["b"].flag.startswith("ok")
+    assert any("more flexible" in n_ for n_ in new.notes) and not any("more flexible" in n_ for n_ in old.notes)
+    for s in "acde":                          # steady files keep the stiff curve, along no path
+        assert not {"rt_drift_tracked", "rt_flexible"} & set(new.files[s].flags)

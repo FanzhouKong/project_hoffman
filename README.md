@@ -14,7 +14,7 @@ This repository holds two things:
 Mosa is the app for `peak3d`: the same program, with a window and a browser interface.
 
 Download the file for your computer from the current release,
-[Mosa v1.5.0](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.5.0) (all releases:
+[Mosa v1.5.1](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.5.1) (all releases:
 [releases page](https://github.com/FanzhouKong/project_hoffman/releases)). Nothing else to install.
 
 | Computer | File | Start |
@@ -349,6 +349,7 @@ and, in larger studies, by whether it returns at the same RT more often than cha
 | `--quant height\|area` | height | value in `aligned_feature_table.tsv` (the other is written too) |
 | `--ppm X` | 5 | m/z tolerance for aligning runs |
 | `--no-rt-correction` | off | group runs on their native RT |
+| `--no-rt-flexible` | off | one stiffness of the RT curve for every run, as up to 1.5.0 (default: more flexible where peaks not used to fit it line up better) |
 | `--no-gap-fill` | off | leave undetected cells empty (0) |
 | `--no-isomer-fill` | off | gap-fill isomer features like any other (by default each gap-fills only from its own side of the midpoint to its proven isomer; see `isomer_pairs.tsv`) |
 | `--isomer-min-codetected N` | 3 | an isomer pair is proven only if both are picked as separate peaks in at least N files ... |

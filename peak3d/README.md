@@ -52,7 +52,15 @@ anchors are matched to the target by mutual-unique m/z matches around the path i
 monotone warp (PCHIP through robustly weighted binned medians, straight lines across anchor-free stretches, constant
 beyond the anchors) is fitted to them on top of it. Every other file, whose anchors one shift and its window all
 reach, is matched and fitted exactly as before (`--no-rt-tracking`: all files that way). Two to three consensus iterations refine the target with the
-union of all anchors. **Do-no-harm check:** the anchors are the strongest, most isolated ions, and
+union of all anchors. **As flexible as the data support:** this curve has one bend per 12 anchors, right for a run that
+drifts slowly but too stiff for a shift that lasts one minute of it: the few anchors there agree with each other, yet are
+rejected as outliers, and compounds of that minute come out as two features. More bends for every file would follow
+scatter instead. So each file is also fitted along its tracked drift (from 1 s off its typical shift), with one bend per 4
+anchors, and with both, and the fits are compared on compounds that are not anchors (found in >= 10 % of the files):
+the distance to the median of the other files, one vote per group of co-eluting features. A more flexible fit is taken
+only when it brings them closer by 3 standard errors, over the run or in one stretch of it, and no stretch gets worse by as
+much and by more than one scan (flags `rt_drift_tracked`, `rt_flexible`; `--no-rt-flexible`: off, as up to 1.5.0).
+**Do-no-harm check:** the anchors are the strongest, most isolated ions, and
 their drift is not always that of the other compounds (compound-specific drift; a constant shift
 extrapolated beyond the first or last anchor). Every warp is therefore checked on held-out features:
 all non-anchor monoisotopic peaks (S/N >= 3, >= 4 scans) that are unambiguous in m/z and RT and are

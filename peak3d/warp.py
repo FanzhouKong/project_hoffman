@@ -280,10 +280,10 @@ def match_anchors(mz_f, rt_f, mz_t, rt_t, ppm: float, delta: float, W_fine: floa
     return i_idx[m], j_idx[m]
 
 
-def fit_warp(x, y, scan_rt, dt: float | None = None, w0=None):
+def fit_warp(x, y, scan_rt, dt: float | None = None, w0=None, per_knot: int = ANCHORS_PER_KNOT):
     """Fit rt_target = f(rt_native) from anchor pairs (x native, y target), tabulated on scan_rt.
     w0: prior weight per anchor (1/cluster size for co-eluting anchors of one compound); the
-    robust (Tukey) weights multiply it. Returns (TableWarp, FitDiag)."""
+    robust (Tukey) weights multiply it. per_knot: one knot per this many anchors. Returns (TableWarp, FitDiag)."""
     x = np.asarray(x, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
     w0 = np.ones(len(x)) if w0 is None else np.asarray(w0, dtype=np.float64)
@@ -318,7 +318,7 @@ def fit_warp(x, y, scan_rt, dt: float | None = None, w0=None):
         # knot count from the number of matched anchors; knot positions from unweighted quantiles
         # of x, so they stay put across IRLS iterations. Within a bin the knot is the weighted
         # median (prior 1/cluster weight x robust weight) of x and of the shift d.
-        K = int(np.clip(len(x) // ANCHORS_PER_KNOT, 2, 1 + int(np.floor(span / spacing_min)) if span > 0 else 2))
+        K = int(np.clip(len(x) // per_knot, 2, 1 + int(np.floor(span / spacing_min)) if span > 0 else 2))
         if w.sum() <= 0:
             break
         edges = np.quantile(x, np.linspace(0, 1, K + 1))

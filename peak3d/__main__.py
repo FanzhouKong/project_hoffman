@@ -71,7 +71,10 @@ def build_parser():
         p.add_argument("--no-rt-correction", action="store_true", help="group on native RT (identity warps)")
         p.add_argument("--no-rt-tracking", action="store_true",
                        help="match each file's anchors around one typical shift instead of along its drift tracked over "
-                            "the run (the RT correction as up to 1.2.4)")
+                            "the run (with --no-rt-flexible: the RT correction as up to 1.2.4)")
+        p.add_argument("--no-rt-flexible", action="store_true",
+                       help="one stiffness of the RT curve for every file, instead of a more flexible one where the features "
+                            "not used to fit it show that it is better (the RT correction as up to 1.5.0)")
         p.add_argument("--no-gap-fill", action="store_true")
         p.add_argument("--no-halogen-test", action="store_true",
                        help="skip the MS1 isotope check for chlorine / bromine (the possible_halogen column)")
