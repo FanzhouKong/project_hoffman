@@ -1,0 +1,68 @@
+name: publish
+# Publish the release of a v* tag from downloads that are already built, when the app run of the tag could not (e.g. no
+# macOS machine was free: "The job was not acquired by Runner"). Each download comes from an app run of the very commit
+# the tag points to, the tag's own run first, then those of main and gui-prototype, and only from a build whose checks all
+# passed. Nothing is built here. Start it on the Actions page: publish > Run workflow > the tag, e.g. v1.5.1. The builds are
+# kept for 14 days.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The tag to publish, e.g. v1.5.1"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency: publish
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Collect the four downloads and publish
+        shell: bash
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]] || { echo "::error::not a release tag: $TAG"; exit 1; }
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha') || { echo "::error::no tag $TAG"; exit 1; }
+          type=${ref% *}; sha=${ref#* }; changes=""
+          if [ "$type" = tag ]; then        # annotated: its message holds the release's changes
+            changes=$(gh api "repos/$GH_REPO/git/tags/$sha" --jq .message)
+            sha=$(gh api "repos/$GH_REPO/git/tags/$sha" --jq .object.sha)
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then echo "::error::$TAG is already published"; exit 1; fi
+          echo "$TAG is commit $sha"
+
+          runs=$(gh api "repos/$GH_REPO/actions/workflows/app.yml/runs?head_sha=$sha&event=push&per_page=50" \
+                 --jq "[.workflow_runs[] | {id, b: .head_branch}] | sort_by(.b != \"$TAG\") | .[] | \"\(.id) \(.b)\"")
+          mkdir upload
+          for f in peak3d-windows-x64.zip peak3d-macos-arm64.zip peak3d-macos-x64.zip peak3d-linux-x64.tar.gz; do
+            name=${f%.zip}; name=${name%.tar.gz}
+            while read -r id branch; do
+              [ -n "$id" ] || continue
+              ok=$(gh api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" \
+                   --jq "[.jobs[] | select(.name == \"${name#peak3d-}\" and .conclusion == \"success\")] | length")
+              has=$(gh api "repos/$GH_REPO/actions/runs/$id/artifacts?per_page=100" \
+                    --jq "[.artifacts[] | select(.name == \"$name\" and (.expired | not))] | length")
+              if [ "$ok" -gt 0 ] && [ "$has" -gt 0 ]; then
+                gh run download "$id" --name "$name" --dir upload < /dev/null || continue
+                [ -s "upload/$f" ] && { echo "$f: run $id ($branch)"; break; }
+              fi
+            done <<< "$runs"
+            [ -s "upload/$f" ] || { echo "::error::no finished build of $f for $sha: nothing published"; exit 1; }
+          done
+          ls -la upload
+          [ "$(ls upload | wc -l)" -eq 4 ] || { echo "::error::expected 4 files"; exit 1; }
+
+          notes="Standalone Mosa app (the peak3d program): download the file for your computer, unzip, double-click (see the README for the one-time security confirmation on macOS and Windows). Built from ${sha::7} on ${TAG}."
+          if [ -n "$changes" ]; then printf '%s\n\n%s\n' "$changes" "$notes" > notes.md; else printf '%s\n' "$notes" > notes.md; fi
+          cat notes.md
+          pre=(); [[ "$TAG" =~ (a|b|rc)[0-9]+$ ]] && pre=(--prerelease)
+          gh release create "$TAG" upload/* --verify-tag --title "Mosa $TAG" --notes-file notes.md "${pre[@]}"
