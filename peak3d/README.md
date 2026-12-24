@@ -86,6 +86,17 @@ on the corrected axes: m/z within each pair's own intensity-dependent tolerance,
 larger of 3x the anchor residual MAD and half the narrower peak's width (apexes of one compound
 overlap), one member per file; a second pass merges same-ion groups with overlapping RT ranges
 and no file in common (fragments of one wandering apex; isomers share files and stay separate).
+A peak whose intensity drops for a scan or two in a few files is picked there as two, and the second piece founds a row
+that gap filling then fills with the whole peak of every other file. Such a side row is joined to its compound's row
+(`splits.py`, always on, nothing to set) when it lies inside the main row's peak in most files and, in the files where
+both were picked, (1) the valley is lower than two peaks of the compound's own width could leave at that distance, and
+(2) one compound is more likely than two, given how often peaks are split in this study and whether the main row's usual
+RT is that of its own piece (an isomer) or of both pieces together (one split peak). The study's split rate is estimated
+together with the decisions. In a split file the row takes the higher piece's height and the area of both;
+`joined_rows.tsv` lists every joined row. Needs at least three files.
+On the benchmark (all rules on the same picks) known compounds with a second row went from 2,467 to 2,235, known compounds
+found from 47,798 to 47,774, and 16 of 2,845 pairs of real isomers ended in one row; a rule with fixed limits joined 26 of
+these pairs, the valley test alone 229. The step takes 2 to 3 s on 220 to 270 files.
 Missing cells are gap-filled from the raw centroids on each file's native axis.
 
 **Intensity-dependent noise model.** The cell noise surface is the detection floor. On top of it every
@@ -240,6 +251,7 @@ Options: `--ppm 5`, `--rt-tol-max 0.25`, `--min-score 0.5`, `--min-presence 2`, 
 | `compounds.tsv` | one row per compound group: compound_id, base_group_id, mz_base, rt, n_members, n_kept, neutral_mass, members, roles, mz_members |
 | `compound_pairs.tsv` | every co-eluting pair tested: gid_a, gid_b, r_shape (EIC Pearson r over the shared files, height-weighted mean; median or pooled with `--compound-shape`), n_files_shape, r_int (log-height Pearson r across present files), n_files_int, relation (known adduct/13C difference), edge, mz_a, mz_b |
 | `presence_mask.tsv` | every group before the presence rule: 2 detected, 1 confirmed peak in the gap-filled chromatogram, 0 absent, per file |
+| `joined_rows.tsv` | side rows joined to the row whose split peak they were pieces of: group_id (the row they went to), mz, rt, rt_side (min), n_detected and n_side (files picked before joining), n_split (files with both pieces), log_odds (two compounds against one, < 0) |
 | `background_groups.tsv` | groups dropped as fluctuations of an ion that is always there: group_id, mz, rt, n_detected, n_unflagged, p_chance, reason (persistent, chance) |
 | `aligned_feature_area.tsv` | same layout with areas |
 | `filled_mask.tsv` | 1 where a value was gap-filled rather than detected |

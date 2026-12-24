@@ -25,6 +25,7 @@ from .estimate import (apply_scan_gains, estimate, parse_overrides, refit_after_
                        variant_label)
 from .gapfill import fill_file
 from .grouping import chance_p, consensus, group_features, merge_complementary
+from .splits import join_split_rows
 from .isomers import clip_windows, proven_pairs, territories
 from .compounds import cluster_compounds, group_iso_parent as _group_iso_parent, write_compounds
 from .io import Cloud, load_cloud
@@ -370,7 +371,8 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
             fwhms.append(fp["fwhm_med"])
         parts.append(pd.DataFrame({"mz": df["mz_corr"].values, "rt": df["rt_corr"].values, "rt_min": df["rt_min_corr"].values,
                                    "rt_max": df["rt_max_corr"].values, "height": df["height"].values,
-                                   "area": df["area"].values, "noise": df["noise"].values, "file": k, "row": np.arange(len(df)),
+                                   "area": df["area"].values, "noise": df["noise"].values,
+                                   "fwhm": df["fwhm"].values, "valley": 1.0 - df["persistence_rel"].values, "file": k, "row": np.arange(len(df)),
                                    "iso_offset": df["iso_offset"].values.astype(np.int64),
                                    "charge": df["charge"].values.astype(np.int64),
                                    "iso_parent": df["iso_parent"].values.astype(np.int64),
@@ -405,11 +407,32 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
         cons = consensus(gid, A["mz"].values, A["rt"].values, A["rt_min"].values, A["rt_max"].values, A["height"].values)
     G = len(cons["mz"])
     log(f"complementary merge: {G0} -> {G} groups")
+    # a peak the intensity of which dropped for a scan or two in a few files was picked there as two; the second piece
+    # founded a row of its own, joined here to its compound's row (peak3d/splits.py). A keeps one pick per row and file
+    # from here on, A_all every pick
+    A_all = A
+    gid_all = gid
+    pieces = None        # m/z, RT and unflagged picks of the joined rows
+    if N > 2:
+        n_clear = np.bincount(gid[~A["persistent"].values.astype(bool)], minlength=G)
+        gid_all, whole, A_all, joined, split_rate = join_split_rows(gid, A, cons, res.ppm_tol, dt_med)
+        write_tsv(joined[["group_id", "mz", "rt", "rt_side", "n_a", "n_b", "both", "log_odds"]].rename(
+            columns={"n_a": "n_detected", "n_b": "n_side", "both": "n_split"}), output / "joined_rows.tsv", "%.6g",
+            text_formats=MZ_TEXT)
+        if len(joined):
+            side = joined["b"].to_numpy(np.int64)
+            pieces = (cons["mz"][side], cons["rt"][side], n_clear[side])
+            A, gid = A_all[whole].reset_index(drop=True), gid_all[whole]
+            cons = consensus(gid, A["mz"].values, A["rt"].values, A["rt_min"].values, A["rt_max"].values, A["height"].values)
+            G = len(cons["mz"])
+        stage_times["n_rows_joined"] = int(len(joined))
+        log(f"split peaks: {len(joined)} rows were pieces of another row's peak and joined to it ({int((~whole).sum())} "
+            f"peaks split within a file, {100 * split_rate:.1f} % of the picks of such rows) -> {G} groups")
     A["gid"] = gid
     for k, s in enumerate(stems):                # the lists are written once, with group_kept, after the presence rule
-        sel = A["file"].values == k
+        sel = A_all["file"].values == k
         g = np.empty(len(feats[s]), np.int64)
-        g[A["row"].values[sel]] = gid[sel]
+        g[A_all["row"].values[sel]] = gid_all[sel]
         feats[s]["group_id"] = g
     stage_times["group_s"] = round(time.perf_counter() - tic, 3)
     log(f"grouped {len(A)} features from {N} files into {G} groups ({stage_times['group_s']} s)")
@@ -503,7 +526,8 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
         first, last = np.full(G, np.inf), np.full(G, -np.inf)          # the RT range of each group's unflagged picks
         np.minimum.at(first, gid[~marked], A["rt"].values[~marked])
         np.maximum.at(last, gid[~marked], A["rt"].values[~marked])
-        p_ch = (chance_p(cons["mz"], cons["rt"], n_clear, N, res.ppm_tol, 2.0 * rt_tol, np.where(n_clear > 0, last - first, 0.0))
+        p_ch = (chance_p(cons["mz"], cons["rt"], n_clear, N, res.ppm_tol, 2.0 * rt_tol,
+                         np.where(n_clear > 0, last - first, 0.0), pieces)
                 if chance > 0 else (n_clear == 0).astype(float))
         by_mark = keep_g & (n_clear == 0)
         by_chance = keep_g & ~by_mark & (p_ch > chance) & (chance > 0)
@@ -522,7 +546,7 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
         return counts.argmax(axis=1)
     g_iso = _mode(A["iso_offset"].values, 4)
     g_z = _mode(A["charge"].values, 4)
-    g_iso_parent = _group_iso_parent(A, gid, G, g_iso)
+    g_iso_parent = _group_iso_parent(A_all, gid_all, G, g_iso)
 
     # compound groups: adducts, in-source fragments, multimers and their isotopes of one compound
     comp = None

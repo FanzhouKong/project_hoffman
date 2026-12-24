@@ -381,10 +381,12 @@ def _feature_spans(output: Path, stems, group_ids):
         idx = np.array([row_of.get(int(g), -1) for g in d["group_id"]], np.int64)
         ok = idx >= 0
         idx, d = idx[ok], d[ok]
-        mz_min[idx, j], mz_max[idx, j] = d["mz_min"].to_numpy(float), d["mz_max"].to_numpy(float)
-        m = d["mz"].to_numpy(float)
-        rel_lo[idx, j] = (m - mz_min[idx, j]) / m * 1e6
-        rel_hi[idx, j] = (mz_max[idx, j] - m) / m * 1e6
+        m, lo, hi = (d[c].to_numpy(float) for c in ("mz", "mz_min", "mz_max"))
+        # a peak split in this file has a line per piece (peak3d/splits.py): the span holds all of them
+        np.fmin.at(mz_min, (idx, j), lo)
+        np.fmax.at(mz_max, (idx, j), hi)
+        np.fmax.at(rel_lo, (idx, j), (m - lo) / m * 1e6)
+        np.fmax.at(rel_hi, (idx, j), (hi - m) / m * 1e6)
     return mz_min, mz_max, rel_lo, rel_hi
 
 

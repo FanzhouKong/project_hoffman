@@ -50,7 +50,7 @@ RESULT_FILES = ("aligned_feature_table.tsv", "aligned_feature_area.tsv", "aligne
                 "saturated_mask.tsv",
                 "presence_mask.tsv", "params.json", "ms2_spectra.msp", "ms2_consensus.msp", "ms2_spectra_denoised.msp",
                 "ms2_consensus_denoised.msp", "ms2_map.tsv", "identifications.tsv", "feature_annotations.tsv", "annotation_import.tsv",
-                "background_groups.tsv")
+                "background_groups.tsv", "joined_rows.tsv")
 CACHED_OUTPUTS = 3      # results folders whose bundles the server keeps in memory
 REFRESH_DELAY = 3.0     # s after the last annotation before report.html is rewritten (clicks come in bursts)
 RT_COLS = ("rt", "rt_min", "rt_max", "rt_sd")    # minutes in the tables; the GUI shows and exports seconds

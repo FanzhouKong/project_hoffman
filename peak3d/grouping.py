@@ -187,15 +187,21 @@ CHANCE_ROWS = 4          # ... and there must be this many groups of them, or th
 CHANCE_SHARE = 0.2       # a group picked in more than this share of the files is a peak, not scatter
 
 
-def chance_p(mz, rt, n, n_files: int, ppm: float, window: float, spread=None) -> np.ndarray:
+def chance_p(mz, rt, n, n_files: int, ppm: float, window: float, spread=None, pieces=None) -> np.ndarray:
     """Probability that a group's picks fell together by chance. An ion that never goes away is picked at a different
     time in every file; those picks are spread over many groups of few files each, and some meet at one time by accident.
     Per group: the picks of the same ion (within ppm) in other groups of at most CHANCE_SHARE x n_files files, within
     CHANCE_SPAN windows either side, give the rate; p = Poisson probability of n or more picks in one window (the RT
     range one group gathers; for a group whose own picks span more than that, ``spread``, that range) at that rate.
-    0 with fewer than CHANCE_ROWS such groups, 1 for a group with n = 0."""
+    0 with fewer than CHANCE_ROWS such groups, 1 for a group with n = 0. ``pieces`` (m/z, rt, n): rows joined to
+    another one since (splits.py); they count for the rate as if they still stood, so that joining a row never brings
+    back another row of the same ion that would be dropped beside it."""
     from scipy.stats import poisson
     mz, rt, n = np.asarray(mz, float), np.asarray(rt, float), np.asarray(n, np.int64)
+    if pieces is not None and len(pieces[0]):
+        k = len(pieces[0])
+        wide = None if spread is None else np.r_[np.asarray(spread, float), np.zeros(k)]
+        return chance_p(np.r_[mz, pieces[0]], np.r_[rt, pieces[1]], np.r_[n, pieces[2]], n_files, ppm, window, wide)[:-k]
     p = np.zeros(len(mz))
     p[n <= 0] = 1.0
     few = np.flatnonzero((n > 0) & (n <= CHANCE_SHARE * n_files))

@@ -14,7 +14,7 @@ This repository holds two things:
 Mosa is the app for `peak3d`: the same program, with a window and a browser interface.
 
 Download the file for your computer from the current release,
-[Mosa v1.5.1](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.5.1) (all releases:
+[Mosa v1.5.3](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.5.3) (all releases:
 [releases page](https://github.com/FanzhouKong/project_hoffman/releases)). Nothing else to install.
 
 | Computer | File | Start |
@@ -136,6 +136,7 @@ reuse the compiled code.
 | `filled_mask.tsv` | 1 where a value was gap-filled rather than detected |
 | `saturated_mask.tsv` | 1 where the peak detected in that file is saturated: some of its scans are at the detector's ceiling, so its height and area are too low and not proportional to the amount (the feature also carries the flag `saturated` in `features/<file>.tsv`) |
 | `background_groups.tsv` | features removed because they are only fluctuations of a background ion or of a long tail (m/z, RT, files, reason) |
+| `joined_rows.tsv` | one line per second row that was only a piece of another feature's peak: in a few files the signal dropped inside the peak and it was picked as two. The feature it was joined to (`group_id`), m/z, both RTs (min) and in how many files the peak was split |
 | `isomer_pairs.tsv` | features at the same m/z proven to be different compounds (isomers): both picked as separate peaks in the same files, in a consistent order; each gap-fills only from its own side of `boundary` (min), so a missing isomer is not filled with its neighbour's peak |
 | `features/<file>.tsv` | every feature of each file, with shape, S/N and quality descriptors |
 | `rt_correction/` | per-file RT warps and a summary of the correction |
