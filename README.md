@@ -350,7 +350,6 @@ and, in larger studies, by whether it returns at the same RT more often than cha
 | `--quant height\|area` | height | value in `aligned_feature_table.tsv` (the other is written too) |
 | `--ppm X` | 5 | m/z tolerance for aligning runs |
 | `--no-rt-correction` | off | group runs on their native RT |
-| `--no-rt-flexible` | off | one stiffness of the RT curve for every run, as up to 1.5.0 (default: more flexible where peaks not used to fit it line up better) |
 | `--no-gap-fill` | off | leave undetected cells empty (0) |
 | `--no-isomer-fill` | off | gap-fill isomer features like any other (by default each gap-fills only from its own side of the midpoint to its proven isomer; see `isomer_pairs.tsv`) |
 | `--isomer-min-codetected N` | 3 | an isomer pair is proven only if both are picked as separate peaks in at least N files ... |

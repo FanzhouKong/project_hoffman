@@ -32,58 +32,39 @@ where many compounds elute the short basins of a cell hold fragments of real ion
 Orbitrap baseline the cell noise sets the scale; on a zig-zagging background ion its own ripple
 does; and a narrow spike loses more height to the smoothing than a peak of the expected width.
 
-**RT correction from the data itself.** No internal standards. Each file's most credible features
-(monoisotopic, high score and S/N, m/z-isolated, spread across the gradient) are anchors. A medoid
-file defines the output RT axis. **Drift tracking:** a file's drift is not one number: a first injection can be
-on time for the first minutes and 20 s late afterwards. Matching its anchors around one typical shift (the method
-up to 1.2.4) kept only the anchors near that shift, and the rest of the run took their shift as a constant: there
-the correction moved compounds that were on time by that much, and one compound came out as two features. So each
-file's drift is first tracked along its whole run against the medoid, on every credible feature (monoisotopic,
-S/N >= 5, >= 5 scans) paired with the medoid features of its m/z within the coarse window: in bins of equal time
-holding >= 30 features, the support of a shift is the share of the bin's features with a partner at that shift,
-counted per feature and per group of co-eluting features, the smaller of the two (so neither one compound's many
-ions nor many scattered ions whose retention depends on the sample decide); the path is the sequence of shifts with
-the largest total support that changes by at most half the time elapsed between bins, a change costing support, so
-it stays with the drift of the neighbouring stretches unless a stretch clearly says otherwise. A bin places the path
-only with >= 10 features on it and no rival shift half as supported; between such bins it is interpolated. The path is
-used only for a file with a stretch of the run farther from the file's one typical shift than the anchor window
-(flag `rt_drift_tracked`): its
-anchors are matched to the target by mutual-unique m/z matches around the path instead of around one shift, and the
-monotone warp (PCHIP through robustly weighted binned medians, straight lines across anchor-free stretches, constant
-beyond the anchors) is fitted to them on top of it. Every other file, whose anchors one shift and its window all
-reach, is matched and fitted exactly as before (`--no-rt-tracking`: all files that way). Two to three consensus iterations refine the target with the
-union of all anchors. **As flexible as the data support:** this curve has one bend per 12 anchors, right for a run that
-drifts slowly but too stiff for a shift that lasts one minute of it: the few anchors there agree with each other, yet are
-rejected as outliers, and compounds of that minute come out as two features. More bends for every file would follow
-scatter instead. So each file is also fitted along its tracked drift (from 1 s off its typical shift), with one bend per 4
-anchors, and with both, and the fits are compared on compounds that are not anchors (found in >= 10 % of the files):
-the distance to the median of the other files, one vote per group of co-eluting features. A more flexible fit is taken
-only when it brings them closer by 3 standard errors, over the run or in one stretch of it, and no stretch gets worse by as
-much and by more than one scan (flags `rt_drift_tracked`, `rt_flexible`; `--no-rt-flexible`: off, as up to 1.5.0).
-**Do-no-harm check:** the anchors are the strongest, most isolated ions, and
-their drift is not always that of the other compounds (compound-specific drift; a constant shift
-extrapolated beyond the first or last anchor). Every warp is therefore checked on held-out features:
-all non-anchor monoisotopic peaks (S/N >= 3, >= 4 scans) that are unambiguous in m/z and RT and are
-found in as many files as the external checks require. Per segment of native RT (the anchor-free head and
-tail on their own when they hold >= 25 features, the rest in quantile segments of >= 50), the warp's shift is scaled by the factor
-in [0, 1] that minimises the mean absolute deviation of these features from the median of the other
-files (the medoid for 2-3 files): 1 keeps the fit, 0 leaves the file on its native axis. Factors are
-interpolated between segments; the scaled warp stays monotone. On the held-out features the applied
-correction is therefore never worse, segment by segment, than none. Each file's m/z scale is recalibrated against the
-others (batch-wise calibration drifts of a few ppm are common): before anchors are matched, a coarse offset is the mode of
-the m/z differences of anchor pairs within 50 ppm and the coarse RT window (kept when it stands out from chance pairs, and
-centred so that the median file defines the scale); it is removed from every step that matches anchors (medoid choice,
-matching, consensus, do-no-harm check), and the median offset of the matched inlier anchors against the consensus refines
+**RT correction from the data itself.** No internal standards. The correction rests on each file's landmarks (`landmarks.py`;
+"anchors" in the output files): of 40 equal stretches of the run the 60 tallest monoisotopic peaks each (S/N >= 3, >= 4 scans, not on a
+persistent ion) that cannot be mistaken for another one, i.e. at least 3 x as tall as any other peak of their m/z within the
+search window. A small peak next to a tall one therefore never costs the tall one its place, and small peaks have no say
+in the correction. A medoid file defines the output RT axis; every other file gets the shift curve its landmarks agree on.
+The shift is modelled as a process along the run that mostly changes little and rarely jumps; a landmark says "the shift here
+is d, give or take its scatter, unless I am a miss", with every partner of its m/z in the window (10 % of the run, 0.3 to 4 min)
+considered, and all possible curves are weighed at once on a time x shift grid (forward-backward; the median of the
+curves is taken, first over the whole window coarsely, then around that curve at a third of a scan). One long drift, a first
+injection that is late only after some minutes, and a shift that lasts one minute are all just curves. What keeps single
+peaks from steering it: what one landmark can say is capped, so a move needs several that agree; n landmarks that elute
+together count as sqrt(n); and where fewer than half of the landmarks around lie on the curve they lose their say, so a group of
+compounds that moved on its own does not carry the others along. What the study itself decides: how far landmarks scatter
+and how often they miss, per class of S/N, and per file how fast its shift may change (`shift_rate_s`), from the evidence of
+its landmarks and what is common in the study. Four rounds: against the medoid's landmarks, then against those of all files on
+the corrected axis (in >= 3 files and >= 10 % of them). Nothing to set. A file with fewer than 8 landmarks that have a partner gets
+one shift when at least 4 agree on it, else none. As a check, every clear peak (S/N >= 3, alone at its m/z, in at least half
+of the files) is compared with the median of the other files before and after correction (`check_dev_*_s`; flag
+`rt_residual_high`). Each file's m/z scale is recalibrated against the
+others (batch-wise calibration drifts of a few ppm are common): before landmarks are matched, a coarse offset is the mode of
+the m/z differences of landmark pairs within 50 ppm and the coarse RT window (kept when it stands out from chance pairs, and
+centred so that the median file defines the scale); it is removed from every step that matches landmarks (medoid choice,
+matching, target, check), and the median offset of the landmarks on the curve against the target refines
 it. Without the coarse step, matching within the narrow tolerance would see only offsets well inside it. The offset is a
 curve over each file's run time, so a calibration that drifts or jumps mid-run is followed: a file whose pairs fall into
 two modes (a jump, as in 25 PR002464 injections at 1.3-4.5 min) gets a step where its pairs switch, when a step fits
 them as well as a running median does (a drift keeps the running median); the jump is also looked for with the file's
-strongest features over the whole run, since anchors leave out the run's ends and can have gaps; and a file with no
+strongest features over the whole run, since landmarks leave out the run's ends and can have gaps; and a file with no
 mode against the reference (a U-13C-only sample against a 12C one) is measured against the file it shares most pairs
 with. `--mz-static` keeps one offset per file instead. Gap-filling extracts each file at the group m/z on that file's
 own scale (at the group's time). Features are then grouped across files
 on the corrected axes: m/z within each pair's own intensity-dependent tolerance, RT within the
-larger of 3x the anchor residual MAD and half the narrower peak's width (apexes of one compound
+larger of 3x the landmarks' scatter and half the narrower peak's width (apexes of one compound
 overlap), one member per file; a second pass merges same-ion groups with overlapping RT ranges
 and no file in common (fragments of one wandering apex; isomers share files and stay separate).
 A peak whose intensity drops for a scan or two in a few files is picked there as two, and the second piece founds a row
@@ -259,9 +240,9 @@ Options: `--ppm 5`, `--rt-tol-max 0.25`, `--min-score 0.5`, `--min-presence 2`, 
 | `features/<stem>.tsv` | per-file features: mz, rt, rt_apex, height, area, area_bsub, rt_min, rt_max, scans, n_scans, n_gaps, fwhm, asym, mz_sd_ppm, baseline (where the bounds walk stopped), baseline_lo, noise (cell floor, used in the S/N), snr, prominence_rel, persistence, gauss_r2, ridge_ratio, background_ratio, far_level, tv_ratio, n_valleys, tv_excess, noise_i (sigma at the apex under the file's noise law), iso_offset, charge, iso_parent, iso_ratio, score_rule, score_model, score, flags, rt_corr, rt_min_corr, rt_max_corr, is_anchor, group_id, group_kept, compound_id, role |
 | `features/<stem>.params.json` | every per-file estimated parameter, counts and stage timings |
 | `rt_correction/<stem>.tsv` | the warp: scan, rt_native, rt_corr |
-| `rt_correction/summary.tsv` | per file: role, anchor tier, counts, knots, coarse shift, max shift, MAD before/after (s), anchors matched relative to the median file (flag few_anchors_matched below 0.8, shown first), m/z offset and its coarse part (ppm), do-no-harm check (validation features, smallest / median factor, their mean deviation native / anchor fit / applied, s), drift tracking (features paired with the medoid, bins that placed the path, range of the tracked drift along the run and its largest distance from the file's one shift, s), flag (rt_drift_tracked: that distance exceeds the anchor window; rt_residual_high, shown first: the applied deviation stays >= 4 x the study's median and >= 2 scans, with >= 8 files checked; the file's retention changed in a way the correction could not follow) |
-| `rt_correction/anchors.tsv` | every matched anchor with residuals before/after the anchor fit (before the do-no-harm scaling) |
-| `qc/` | drift curves, residual histograms, anchor fits, presence histogram, `holdout.tsv` |
+| `rt_correction/summary.tsv` | per file: role, n_anchors (its landmarks), n_matched (with a partner in the study near the curve) and that relative to the median file (flag few_anchors_matched below 0.8, shown first), n_inlier (on the curve), largest shift and range of the shift (s), shift_rate_s (how fast its shift was found to change, s in one minute), uncertainty_s (median 68 % half-width of the correction), MAD of the matched landmarks before/after (s), m/z offset and its coarse part (ppm), check_n clear peaks and their mean deviation from the other files before / after (s), flag (rt_residual_high, shown first: that deviation stays >= 4 x the study's median and >= 2 scans, with >= 8 files checked; the file's retention changed in a way the correction could not follow) |
+| `rt_correction/anchors.tsv` | every matched landmark with its residual before/after correction, its weight (probability of being on the curve) and whether it is on it |
+| `qc/` | drift curves, residual histograms, landmark fits, presence histogram, `holdout.tsv` |
 | `params.json` | resolved parameters, versions, medoid, tolerances, stage times |
 
 RT is in minutes everywhere; residuals in the QC files are in seconds.
@@ -270,7 +251,7 @@ RT is in minutes everywhere; residuals in the QC files are in seconds.
 
 `io.py` (CSR point cloud), `estimate.py` (per-file parameters), `kernels.py` (numba watershed),
 `pick.py` (orchestration), `features.py` / `isotopes.py` (descriptors, gates, score),
-`warp.py` / `anchors.py` / `align.py` (RT correction), `grouping.py`, `gapfill.py`, `qc.py`,
+`landmarks.py` / `warp.py` / `anchors.py` / `align.py` (RT correction), `grouping.py`, `gapfill.py`, `qc.py`,
 `pipeline.py`, `__main__.py`, `synth.py` (synthetic data = test oracle), `tests/`.
 
 Tests: `pytest peak3d/tests -m "not perf"` after `pip install -e ".[test]"` (`-m perf` for the speed budget

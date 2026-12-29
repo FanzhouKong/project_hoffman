@@ -57,9 +57,8 @@ def test_three_files_align_to_medoid_axis_and_converge():
     W = _warps()
     feats = {k: _file(truth, W[k], n_decoy=100, seed=i) for i, k in enumerate(W)}
     grids = {k: GRID for k in W}
-    # the anchor fit itself (the do-no-harm scaling is checked against it at the end)
-    res = align_run({k: f.copy() for k, f in feats.items()}, grids, AlignParams(gate=False))
-    assert not res.skipped and res.medoid in W and res.n_iter_done <= 3
+    res = align_run(feats, grids, AlignParams())
+    assert not res.skipped and res.medoid in W
     # every file's corrected RT of a truth feature agrees with the medoid's native RT
     med = res.medoid
     inside = (truth["rt"] > 0.6) & (truth["rt"] < T - 0.6)
@@ -82,16 +81,6 @@ def test_three_files_align_to_medoid_axis_and_converge():
     a = anchors_table(res)
     assert len(a) > 100 and a["is_inlier"].mean() > 0.7
     assert res.rt_tol >= 2 * DT - 1e-9
-    # the do-no-harm check keeps a coherent warp: applied error within 0.1 s of the fit's
-    gated = align_run({k: f.copy() for k, f in feats.items()}, grids, AlignParams())
-    assert gated.medoid == med
-    for k in W:
-        if k == med:
-            continue
-        t = truth["rt"].values[inside]
-        e_fit = np.median(np.abs(res.files[k].warp.forward(W[k](t)) - W[med](t)))
-        e_gate = np.median(np.abs(gated.files[k].warp.forward(W[k](t)) - W[med](t)))
-        assert e_gate <= e_fit + 0.1 / 60, (k, 60 * e_fit, 60 * e_gate)
 
 
 def test_heterogeneous_presence_still_aligns_all_files():
@@ -245,8 +234,8 @@ def test_relaxed_second_mode_keeps_a_short_part_before_a_jump():
     truth = _truth()
     W = _warps()
     feats = {k: _file(truth, W[k], seed=i) for i, k in enumerate("ab")}
-    own = _file(_truth(seed=9), W["c"], seed=5)
-    feats["c"] = pd.concat([_file(truth, W["c"], presence=0.35, seed=2), own], ignore_index=True)
+    own = _file(_truth(400, seed=9), W["c"], seed=5)
+    feats["c"] = pd.concat([_file(truth, W["c"], presence=0.25, seed=2), own], ignore_index=True)
     feats["c"]["feature_id"] = np.arange(len(feats["c"]))
     late = feats["c"]["rt"].values > 1.4
     feats["c"].loc[late, "mz"] = feats["c"]["mz"].values[late] * (1 - 22e-6)
@@ -371,7 +360,7 @@ def test_dynamic_mz_offset_with_few_matched_anchors_is_flat():
     truth = _truth()
     W = _warps()
     seen = set()
-    for n in range(10, 26, 2):                       # small files: some match 8 or 9 anchors (a fit, but no curve)
+    for n in range(7, 20):                           # small files: some match 8 or 9 anchors (a fit, but no curve)
         feats = {k: _file(truth, W[k], seed=i) for i, k in enumerate(W)}
         feats["d"] = _file(truth.iloc[::len(truth) // n].reset_index(drop=True), W["a"], seed=5)
         res = align_run(feats, {k: GRID for k in [*W, "d"]}, AlignParams(mz_dynamic=True))
@@ -393,113 +382,6 @@ def test_file_matching_few_anchors_is_flagged_first():
     assert not any(s.loc[k, "flag"].startswith("few_anchors") for k in W)
 
 
-def test_cluster_weights_sum_to_clusters():
-    from peak3d.anchors import cluster_weights
-    rt = np.array([1.00, 1.01, 1.02, 3.0, 5.0, 5.005])
-    width = np.full(6, 0.1)              # quarter base width = 0.025 min
-    w = cluster_weights(rt, width)
-    assert np.allclose(w, [1 / 3, 1 / 3, 1 / 3, 1, 0.5, 0.5])
-    assert round(w.sum()) == 3
-    # no chaining: evenly spaced anchors 0.02 apart form clusters of at most 2 with tol 0.025
-    rt2 = np.arange(0, 1.0, 0.02)
-    w2 = cluster_weights(rt2, np.full(len(rt2), 0.1))
-    assert w2.min() >= 0.5 and round(w2.sum()) >= len(rt2) // 2
-
-
-def _two_population_file(strong, weak, shift_strong, shift_weak, seed=0):
-    """strong ions (anchor grade) and weak ions (score below every anchor tier, still clean peaks),
-    each displaced by its own function of RT"""
-    rng = np.random.default_rng(seed)
-    parts = []
-    for t, sh, score in ((strong, shift_strong, 0.9), (weak, shift_weak, 0.3)):
-        rt = t["rt"].values + sh(t["rt"].values) + 0.2 * DT * rng.standard_normal(len(t))
-        parts.append(pd.DataFrame({"mz": t["mz"].values * (1 + 0.3e-6 * rng.standard_normal(len(t))), "rt": rt,
-                                   "height": t["height"].values, "score": score}))
-    df = pd.concat(parts, ignore_index=True)
-    df["rt_min"], df["rt_max"] = df["rt"] - 0.03, df["rt"] + 0.03
-    df["snr"], df["n_scans"], df["mz_sd_ppm"], df["iso_offset"], df["iso_parent"] = 50.0, 12, 0.4, 0, -1
-    df["feature_id"] = np.arange(len(df))
-    return df[COLS]
-
-
-def _pair_gap(res, feats, a, b, n_strong, rows):
-    """median |corrected RT in b - corrected RT in a| (min) over the weak ions `rows` (same order in both files)"""
-    ia, ib = n_strong + rows, n_strong + rows
-    ua = res.files[a].warp.forward(feats[a]["rt"].values[ia])
-    ub = res.files[b].warp.forward(feats[b]["rt"].values[ib])
-    return float(np.median(np.abs(ub - ua)))
-
-
-def test_gate_removes_unsupported_extrapolation_before_the_first_anchor():
-    # anchor-grade ions only after 1.5 min; file b drifts by 2.4 s there, but not before 1.5 min,
-    # where the anchor fit can only extrapolate its first knot as a constant shift
-    tr = _truth(900, seed=4)
-    strong, weak = tr.iloc[::3], tr.drop(tr.index[::3])
-    strong = strong[strong["rt"] > 1.5].reset_index(drop=True)
-    weak = weak.reset_index(drop=True)
-    step = lambda t: np.where(t > 1.5, 0.04, 0.0)
-    zero = lambda t: 0.0 * t
-    feats = {"a": _two_population_file(strong, weak, zero, zero, seed=1),
-             "b": _two_population_file(strong, weak, step, step, seed=2),
-             "c": _two_population_file(strong, weak, zero, zero, seed=3)}
-    grids = {k: GRID for k in feats}
-    early = np.flatnonzero((weak["rt"].values > 0.4) & (weak["rt"].values < 1.3))
-    late = np.flatnonzero((weak["rt"].values > 2.0) & (weak["rt"].values < T - 0.4))
-    ns = len(strong)
-    # the do-no-harm check on its own: anchors matched around one shift per file (track=False)
-    off = align_run({k: f.copy() for k, f in feats.items()}, grids, AlignParams(gate=False, track=False))
-    on = align_run({k: f.copy() for k, f in feats.items()}, grids, AlignParams(track=False))
-    assert on.medoid != "b"
-    assert _pair_gap(off, feats, "a", "b", ns, early) > 0.03          # the fit extrapolates the 2.4 s shift
-    assert _pair_gap(on, feats, "a", "b", ns, early) < 0.2 * 0.04     # the gate takes it back
-    assert _pair_gap(on, feats, "a", "b", ns, late) < DT              # and keeps the supported correction
-    g = on.files["b"].gate
-    assert g["lam"][0] < 0.2 and g["lam"][-1] > 0.8 and g["dev_gated_s"] <= g["dev_native_s"]
-    s = summary_table(on)
-    assert {"gate_n_val", "gate_lambda_min", "gate_dev_applied_s"} <= set(s.columns)
-    # one stiffness for every file: a 2.4 s drift is within the anchor window, so the file is not put on a tracked path
-    run = lambda **k: align_run({s: f.copy() for s, f in feats.items()}, grids, AlignParams(**k))
-    stiff = run(flexible=False)
-    assert stiff.files["b"].pre is None and "rt_drift_tracked" not in stiff.files["b"].flags
-    assert np.array_equal(stiff.files["b"].warp.corr, run(flexible=False, track=False).files["b"].warp.corr)
-    # the default takes the path here, since the features that are not anchors ask for it: both parts of the run right
-    default = run()
-    assert default.files["b"].pre is not None and "rt_drift_tracked" in default.files["b"].flags
-    assert _pair_gap(default, feats, "a", "b", ns, early) < DT and _pair_gap(default, feats, "a", "b", ns, late) < DT
-
-
-def test_gate_shrinks_a_drift_only_the_anchors_have():
-    # the anchor-grade ions of file b drift by 2.4 s, the (more numerous) other ions do not
-    tr = _truth(900, seed=5)
-    strong, weak = tr.iloc[::4].reset_index(drop=True), tr.drop(tr.index[::4]).reset_index(drop=True)
-    shift = lambda t: 0.04 + 0.0 * t
-    zero = lambda t: 0.0 * t
-    feats = {"a": _two_population_file(strong, weak, zero, zero, seed=1),
-             "b": _two_population_file(strong, weak, shift, zero, seed=2),
-             "c": _two_population_file(strong, weak, zero, zero, seed=3)}
-    grids = {k: GRID for k in feats}
-    rows = np.flatnonzero((weak["rt"].values > 0.4) & (weak["rt"].values < T - 0.4))
-    off = align_run({k: f.copy() for k, f in feats.items()}, grids, AlignParams(gate=False))
-    on = align_run({k: f.copy() for k, f in feats.items()}, grids, AlignParams())
-    assert on.medoid != "b"
-    assert _pair_gap(off, feats, "a", "b", len(strong), rows) > 0.03
-    assert _pair_gap(on, feats, "a", "b", len(strong), rows) < 0.2 * 0.04
-    assert on.files["b"].warp_fit is not None and np.max(on.files["b"].gate["lam"]) < 0.2
-
-
-def test_gate_keeps_a_coherent_warp():
-    truth = _truth()
-    W = _warps()
-    feats = {k: _file(truth, W[k], n_decoy=100, seed=i) for i, k in enumerate(W)}
-    res = align_run(feats, {k: GRID for k in W}, AlignParams())
-    for k, fa in res.files.items():
-        if k == res.medoid:
-            assert fa.gate is None
-            continue
-        assert fa.gate is not None and np.median(fa.gate["lam"]) > 0.9, fa.gate["lam"]
-        assert fa.gate["dev_gated_s"] < 0.5 * fa.gate["dev_native_s"]
-
-
 def _late_start_files(n=1500, seed=21):
     """five files; b is on time until 1.3 min and 18 s late from 2.3 min on (a first injection: the early part of
     its run did not drift with the rest), the others drift by a second or two"""
@@ -516,133 +398,16 @@ def _gap(res, feats, a, b, rows):
                                   - res.files[a].warp.forward(feats[a]["rt"].values[rows]))))
 
 
-def test_tracking_follows_a_drift_wider_than_the_anchor_window():
-    """file b: no shift before 1.3 min, 18 s after 2.3 min. One typical shift per file (the method up to 1.2.4)
-    matches the late anchors only (the window around the 18 s is +-6 s) and gives the early part their shift, so the
-    early compounds end up ~18 s from the other files. Tracking the drift along the run first matches the anchors
-    everywhere, and the whole run is aligned"""
-    truth, feats, grids = _late_start_files()
-    rt = truth["rt"].values
-    early, ramp, late = [np.flatnonzero((rt > lo) & (rt < hi)) for lo, hi in ((0.4, 1.2), (1.5, 2.1), (2.5, T - 0.4))]
-    off = align_run({k: f.copy() for k, f in feats.items()}, grids, AlignParams(track=False))
-    on = align_run({k: f.copy() for k, f in feats.items()}, grids, AlignParams())
-    assert on.medoid == off.medoid != "b"
-    m = on.medoid
-    assert _gap(off, feats, m, "b", early) > 0.1                    # 6 s and more: the bug
-    assert _gap(off, feats, m, "b", late) < DT
-    for rows in (early, ramp, late):
-        assert _gap(on, feats, m, "b", rows) < DT
-    fb = on.files["b"]
-    assert fb.pre is not None and "rt_drift_tracked" in fb.flags and fb.flag.startswith("ok")
-    assert fb.drift["range_s"] > 15 and fb.drift["off_s"] > 15 and fb.drift["ok"].sum() >= 10
-    assert abs(fb.pre.shift(0.8)) < DT and abs(fb.pre.shift(3.5) + 0.3) < 2 * DT      # the path itself
-    assert fb.diag.n > 1.5 * off.files["b"].diag.n                 # anchors matched along the whole run now
-    assert np.all(np.diff(fb.warp.corr) > 0)
-    assert any(n_.startswith("rt drift tracked: 1 file") for n_ in on.notes)
-    for k in "acde":                                               # steady files: matched as before, not on a path
-        if k != m:
-            assert on.files[k].pre is None and "rt_drift_tracked" not in on.files[k].flags
-            assert on.files[k].drift["off_s"] < 3 and np.max(np.abs(on.files[k].warp.corr - off.files[k].warp.corr)) < DT
-    s = summary_table(on).set_index("file")
-    assert {"drift_n", "drift_bins", "drift_range_s", "drift_off_s"} <= set(s.columns) and s.loc["b", "drift_off_s"] > 15
-    assert "rt_drift_tracked" in s.loc["b", "flag"]
-
-
-def test_tracking_off_is_the_single_shift_method():
-    _, feats, grids = _late_start_files()
-    res = align_run({k: f.copy() for k, f in feats.items()}, grids, AlignParams(track=False))
-    assert all(fa.pre is None and fa.drift is None and "rt_drift_tracked" not in fa.flags for fa in res.files.values())
-    assert np.isnan(summary_table(res)["drift_range_s"]).all()
-
-
-def _path_case(x, late, x_ref=None):
-    """a file and a reference for _drift_path: features at native RT x in the file, x - late in the reference"""
-    from peak3d.align import FileAlignment
-    from peak3d.warp import TableWarp
-    x, late = np.asarray(x, float), np.asarray(late, float)
-
-    def table(rt):
-        df = pd.DataFrame({"mz": 100.0 + 0.37 * np.arange(len(rt)), "rt": rt, "height": 1e5})
-        df["rt_min"], df["rt_max"] = df["rt"] - 0.03, df["rt"] + 0.03
-        df["score"], df["snr"], df["n_scans"], df["mz_sd_ppm"], df["iso_offset"], df["iso_parent"] = 0.9, 50.0, 12, 0.4, 0, -1
-        df["feature_id"] = np.arange(len(df))
-        return df[COLS]
-
-    fa = FileAlignment("f", TableWarp.identity(GRID), dt=DT, span=T)
-    fm = FileAlignment("m", TableWarp.identity(GRID), dt=DT, span=T)
-    return fa, table(x + 0.1 * DT * np.random.default_rng(2).standard_normal(len(x))), fm, table(x - late)
-
-
-def test_drift_path_stays_with_the_features_that_are_on_time():
-    """between 2 and 3 min twelve scattered ions of the file elute 15 s late (their retention depends on the sample,
-    not on the run) while the other ions there, among them two groups of twenty co-eluting ones, are on time: the
-    path does not leave the on-time features, there or anywhere"""
-    from peak3d.align import _drift_path
-    rng = np.random.default_rng(4)
-    base = np.arange(0.3, 4.76, 0.02)
-    lone = np.arange(2.05, 2.96, 0.08)
-    swarms = np.concatenate([c + rng.uniform(-0.003, 0.003, 20) for c in (2.33, 2.67)])
-    x = np.concatenate([base, lone, swarms])
-    late = np.concatenate([np.zeros(len(base)), np.full(len(lone), 0.25), np.zeros(len(swarms))])
-    pre, info = _drift_path(*_path_case(x, late), 5.0)
-    assert info["ok"].sum() >= 5 and np.max(np.abs(info["shift"][info["ok"]])) < DT
-    assert pre is not None and np.max(np.abs(pre.shift(GRID))) < DT
-
-
-def test_drift_path_does_not_follow_one_compound():
-    """forty co-eluting ions (one compound: adducts, fragments) elute 9 s late, the thirty-odd other ions around
-    them are on time: the forty count once among the compounds, and the path stays"""
-    from peak3d.align import _drift_path
-    rng = np.random.default_rng(5)
-    base = np.arange(0.3, 4.76, 0.02)
-    swarm = 2.505 + rng.uniform(-0.003, 0.003, 40)
-    x = np.concatenate([base, swarm])
-    late = np.concatenate([np.zeros(len(base)), np.full(40, 0.15)])
-    pre, info = _drift_path(*_path_case(x, late), 5.0)
-    assert pre is not None and np.max(np.abs(pre.shift(GRID))) < DT
-
-
-def test_drift_path_needs_features_shared_with_the_reference():
-    """nothing in common with the reference (or too few features): no path, and the file is handled as before"""
-    from peak3d.align import _drift_path
-    fa, f, fm, m = _path_case(np.arange(0.3, 4.76, 0.02), 0.0)
-    m["mz"] += 0.2                                                   # no partner within 5 ppm
-    pre, info = _drift_path(fa, f, fm, m, 5.0)
-    assert pre is None and info["n"] == 0
-    fa, f, fm, m = _path_case(np.arange(0.3, 4.76, 0.3), 0.0)        # 15 features: fewer than one bin
-    assert _drift_path(fa, f, fm, m, 5.0)[0] is None
-
-
-def test_loo_median_and_scale_factor_match_brute_force():
-    from peak3d.align import _loo_median, _scale_factor
-    rng = np.random.default_rng(0)
-    gid = rng.integers(0, 40, 400)
-    gid = gid[np.isin(gid, np.flatnonzero(np.bincount(gid) >= 2))]
-    u = rng.normal(size=len(gid))
-    got = _loo_median(gid, u)
-    for i in range(len(gid)):
-        others = u[(gid == gid[i]) & (np.arange(len(gid)) != i)]
-        assert np.isclose(got[i], np.median(others))
-    lam_grid = np.linspace(0, 1, 2001)
-    for seed in range(20):
-        r = np.random.default_rng(seed)
-        d, sh = r.normal(size=60), r.normal(0.5, 1.0, size=60)
-        lam, gain = _scale_factor(d, sh)
-        best = np.abs(d[None, :] + lam_grid[:, None] * sh[None, :]).sum(1).min()
-        assert np.abs(d + lam * sh).sum() <= best + 1e-9
-        assert 0.0 <= lam <= 1.0 and gain >= -1e-12
-
-
 def test_flag_rt_residual_rule():
     """rt_residual_high: applied held-out deviation >= 4 x the study median and >= 2 scans, with >= 8 files checked;
-    the medoid and files without do-no-harm numbers are not judged; the warning comes first in the flag"""
+    the medoid and files without a check are not judged; the warning comes first in the flag"""
     from peak3d.align import FileAlignment, flag_rt_residual
     from peak3d.warp import TableWarp
 
     def files(devs):
-        fs = {"m": FileAlignment("m", TableWarp.identity(GRID), role="medoid", gate={"dev_gated_s": 9.0})}
+        fs = {"m": FileAlignment("m", TableWarp.identity(GRID), role="medoid", check={"dev_applied_s": 9.0})}
         for i, d in enumerate(devs):
-            fs[f"f{i}"] = FileAlignment(f"f{i}", TableWarp.identity(GRID), gate=None if d is None else {"dev_gated_s": d})
+            fs[f"f{i}"] = FileAlignment(f"f{i}", TableWarp.identity(GRID), check=None if d is None else {"dev_applied_s": d})
         return fs
 
     fs = files([0.2] * 8 + [0.9, None])
@@ -673,21 +438,19 @@ def test_rt_residual_high_flags_compound_specific_shifts():
     feats = {k: _file(truth, w, n_decoy=60, seed=i) for i, (k, w) in enumerate(W.items())}
     res = align_run({k: f.copy() for k, f in feats.items()}, {k: GRID for k in W}, AlignParams())
     flagged = [k for k, fa in res.files.items() if "rt_residual_high" in fa.flags]
-    assert flagged == ["bad"], {k: fa.gate and fa.gate["dev_gated_s"] for k, fa in res.files.items()}
+    assert flagged == ["bad"], {k: fa.check for k, fa in res.files.items()}
     assert any(n.startswith("rt_residual_high: 1 file") for n in res.notes)
     assert summary_table(res).set_index("file").loc["bad", "flag"].startswith("rt_residual_high")
-    off = align_run({k: f.copy() for k, f in feats.items()}, {k: GRID for k in W}, AlignParams(gate=False))
-    assert not any("rt_residual_high" in fa.flags for fa in off.files.values())
 
 
 def _local_bump_files(n=700, n_alone=150, bump=5.0 / 60, seed=5):
     """five files on one scale but for b, whose compounds between 2.0 and 3.0 min come up to 5 s late (nothing before,
     nothing after): the cocoa run of 2026-12-23. Only n_alone of the ions have their m/z to themselves (the anchors: a
-    handful in that minute); every other ion has an isomer 0.35 min later, so it can never be an anchor"""
+    handful in that minute); every other ion has a small isomer 0.35 min later, which up to 1.5.3 kept it from being used"""
     alone, pairs = _truth(n_alone, seed=seed), _truth(n, seed=seed + 1)
     there = np.flatnonzero((alone["rt"] > 1.9) & (alone["rt"] < 3.1))
     alone = alone.drop(index=there[5:])
-    twin = pairs.assign(rt=pairs["rt"] + 0.35)
+    twin = pairs.assign(rt=pairs["rt"] + 0.35, height=0.1 * pairs["height"])
     truth = pd.concat([alone, pairs, twin[twin["rt"] < T - 0.3]], ignore_index=True)
     W = {k: (lambda t: t) for k in "acde"}
     W["b"] = lambda t: t + bump * np.interp(t, [2.0, 2.3, 2.7, 3.0], [0.0, 1.0, 1.0, 0.0])
@@ -696,19 +459,100 @@ def _local_bump_files(n=700, n_alone=150, bump=5.0 / 60, seed=5):
 
 
 def test_a_shift_of_one_minute_of_the_run_is_followed():
-    """a file late by 5 s in one minute of its run only. One bend of the curve per 12 anchors cannot follow it, and the
-    few anchors there, though they agree, are rejected as outliers (up to 1.5.0: one compound in two rows)"""
+    """a file late by 5 s in one minute of its run only (up to 1.5.0: the few peaks there, though they agree, were rejected as
+    outliers of a stiff curve, and one compound came out as two rows)"""
     truth, feats, grids = _local_bump_files()
     rt = truth["rt"].values
     top, away = np.flatnonzero((rt > 2.35) & (rt < 2.65)), np.flatnonzero((rt < 1.8) | (rt > 3.2))
-    run = lambda **k: align_run({s: f.copy() for s, f in feats.items()}, grids, AlignParams(**k))
-    old, new = run(flexible=False), run()
-    assert old.medoid == new.medoid != "b"
-    m = new.medoid
-    assert _gap(old, feats, m, "b", top) > 3 / 60
-    assert _gap(new, feats, m, "b", top) < 1 / 60
-    assert _gap(new, feats, m, "b", away) < DT
-    assert {"rt_drift_tracked", "rt_flexible"} & set(new.files["b"].flags) and new.files["b"].flag.startswith("ok")
-    assert any("more flexible" in n_ for n_ in new.notes) and not any("more flexible" in n_ for n_ in old.notes)
-    for s in "acde":                          # steady files keep the stiff curve, along no path
-        assert not {"rt_drift_tracked", "rt_flexible"} & set(new.files[s].flags)
+    res = align_run(feats, grids)
+    m = res.medoid
+    assert m != "b" and res.files["b"].flag.startswith("ok")
+    assert _gap(res, feats, m, "b", top) < 1 / 60 and _gap(res, feats, m, "b", away) < DT
+
+
+def test_a_drift_that_starts_late_is_followed_over_the_whole_run():
+    """file b: no shift before 1.3 min, 18 s after 2.3 min (up to 1.2.4 the early part was given the late part's shift)"""
+    truth, feats, grids = _late_start_files()
+    rt = truth["rt"].values
+    res = align_run(feats, grids)
+    m = res.medoid
+    assert m != "b" and np.all(np.diff(res.files["b"].warp.corr) > 0)
+    for lo, hi in ((0.4, 1.2), (1.5, 2.1), (2.5, T - 0.4)):
+        assert _gap(res, feats, m, "b", np.flatnonzero((rt > lo) & (rt < hi))) < DT, (lo, hi)
+    s = summary_table(res).set_index("file")
+    assert s.loc["b", "shift_range_s"] > 15 and (s.drop(index="b")["shift_range_s"] < 5).all()
+
+
+def _fit(x, d, mz=None, w=None, q=5, tgt_x=None):
+    """ShiftFit of landmarks at native RT x whose partners in the target lie d min later"""
+    from peak3d.landmarks import RATES, ShiftFit, first_errors
+    mz = np.linspace(100, 900, len(x)) if mz is None else mz
+    f = ShiftFit(GRID, mz, x, np.ones(len(x)) if w is None else w, np.full(len(x), q), DT)
+    return f.fit(dict(mz=mz, rt=x + d, n=np.ones(len(x))), first_errors(DT), 5.0, np.full(len(RATES), 1 / len(RATES)))
+
+
+def test_no_single_landmark_moves_the_curve():
+    """1.5.3 cocoa: one compound at the end of the run dragged the last seconds of the correction by up to 7 s"""
+    x = np.sort(np.random.default_rng(1).uniform(0.4, 4.0, 60))
+    for d_last in (0.0, 0.04, -0.12):
+        f = _fit(np.r_[x, 4.6], np.r_[np.full(60, 0.02), 0.02 + d_last])
+        assert np.abs(f.warp.shift(GRID) - 0.02).max() < DT, d_last
+    # several that agree do move it, there only
+    f = _fit(np.r_[x, np.linspace(4.5, 4.7, 8)], np.r_[np.full(60, 0.02), np.full(8, 0.10)])
+    assert abs(f.warp.shift(4.6) - 0.10) < DT and abs(f.warp.shift(3.0) - 0.02) < DT
+
+
+def test_a_minority_that_moved_on_its_own_does_not_carry_the_others():
+    rng = np.random.default_rng(3)
+    x = np.sort(rng.uniform(0.4, 4.6, 200))
+    moved = rng.random(200) < 0.3
+    f = _fit(x, np.where(moved, 0.15, 0.0) + 0.2 * DT * rng.standard_normal(200))
+    assert np.abs(f.warp.shift(GRID)).max() < DT
+
+
+def test_too_few_landmarks_give_one_shift_or_none():
+    x = np.linspace(1, 4, 6)
+    f = _fit(x, np.full(6, 0.1))
+    assert f.flag.startswith("global_shift") and np.allclose(f.warp.shift(GRID), 0.1)
+    f = _fit(x, np.array([0.1, -0.2, 0.3, -0.35, 0.2, 0.0]))            # they do not agree
+    assert f.flag.startswith("identity") and f.warp.is_identity
+    assert _fit(x[:3], np.full(3, 0.1)).warp.is_identity
+
+
+def test_small_neighbours_do_not_cost_a_landmark():
+    """a tall peak with small peaks of its m/z next to it is a landmark (up to 1.5.3 any neighbour disqualified it); one
+    with a rival that could be taken for it is not"""
+    from peak3d.landmarks import landmark_candidates
+    f = _file(_truth(100, seed=2), lambda t: t)
+    f["height"] = 1e6
+    f = f[(f["rt"] > 0.5) & (f["rt"] < T - 0.5)].reset_index(drop=True)
+    small, rival = f.iloc[:10].assign(rt=f["rt"] + 0.2, height=2e5), f.iloc[10:20].assign(rt=f["rt"] + 0.2, height=5e5)
+    g = pd.concat([f, small, rival], ignore_index=True)
+    got = set(landmark_candidates(g, 0.0, T, 5.0, 0.5))
+    assert set(range(10)) <= got and not set(range(10, 20)) & got
+    assert not set(range(len(f), len(g))) & got
+    g["flags"] = np.where(np.arange(len(g)) < 5, "persistent", "")            # background ions never are
+    assert not set(range(5)) & set(landmark_candidates(g, 0.0, T, 5.0, 0.5))
+
+
+def test_dropping_small_peaks_does_not_move_the_correction():
+    truth, W = _truth(900, seed=11), _warps()
+    feats = {k: _file(truth, W[k], n_decoy=150, seed=i) for i, k in enumerate(W)}
+    grids = {k: GRID for k in W}
+    big = {k: f[f["height"] > 5e4].reset_index(drop=True) for k, f in feats.items()}
+    t = np.linspace(0.4, T - 0.4, 200)
+
+    def at(res):           # where compounds at t come out in b and c, on the axis of a (the reference may be another file)
+        return [res.files["a"].warp.inverse(res.files[k].warp.forward(W[k](t))) for k in "bc"]
+    for x, y in zip(at(align_run(feats, grids)), at(align_run(big, grids))):
+        assert np.abs(x - t).max() < 3 * DT and np.abs(x - y).max() < 2 * DT
+
+
+def test_loo_median_matches_brute_force():
+    from peak3d.align import _loo_median
+    rng = np.random.default_rng(0)
+    gid, u = np.repeat(np.arange(40), rng.integers(2, 9, 40)), None
+    u = rng.normal(size=len(gid))
+    got = _loo_median(gid, u)
+    for i in range(len(u)):
+        assert np.isclose(got[i], np.median(u[(gid == gid[i]) & (np.arange(len(u)) != i)]))

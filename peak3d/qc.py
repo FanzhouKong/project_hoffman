@@ -91,12 +91,10 @@ def anchor_fit(fa, path: Path):
                linewidths=0.6, label="matched anchor (outlier)")
     ax.scatter(m["rt_native"][ok], m["residual_before_s"][ok], s=10, color=CAT[0], label="matched anchor")
     g = fa.warp.native
-    if getattr(fa, "pre", None) is not None:
-        ax.plot(g, 60 * fa.pre.shift(g), color=INK2, linewidth=1.0, linestyle=":", label="tracked drift (all credible features)")
-    if fa.warp_fit is not None:
-        ax.plot(g, 60 * fa.warp_fit.shift(g), color=INK2, linewidth=1.0, linestyle="--", label="anchor fit")
-    ax.plot(g, 60 * fa.warp.shift(g), color=INK, linewidth=1.5,
-            label="applied warp (after the do-no-harm check)" if fa.warp_fit is not None else "fitted warp")
+    c = 60 * fa.warp.shift(g)
+    if fa.half is not None:
+        ax.fill_between(g, c - 60 * fa.half, c + 60 * fa.half, color=INK, alpha=0.15, linewidth=0, label="68 % range")
+    ax.plot(g, c, color=INK, linewidth=1.5, label="applied correction")
     ax.legend(frameon=False, fontsize=8)
     _style(ax, "native RT (min)", "consensus - native (s)", f"{fa.stem}: {fa.flag}")
     fig.tight_layout()
