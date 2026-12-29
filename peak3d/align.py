@@ -63,6 +63,7 @@ class FileAlignment:
     n_anchors: int = 0             # its landmarks (the output files keep the name anchors)
     anchor_idx: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))
     anchor_w: np.ndarray = field(default_factory=lambda: np.zeros(0))   # weight per landmark (landmark_weights)
+    anchor_score: float = float("nan")   # quality score its landmarks were required to have (landmarks.LM_SCORES)
     diag: FitDiag = field(default_factory=FitDiag)
     flags: list = field(default_factory=list)
     matched: pd.DataFrame | None = None
@@ -486,7 +487,8 @@ def align_run(features: dict, scan_rt: dict, P: AlignParams | None = None) -> Al
         t0, t_end, dt, span = _file_grid_info(g)
         fa = files[s] = FileAlignment(stem=s, warp=TableWarp.identity(g), dt=dt, span=span)
         f = features[s]
-        a = fa.anchor_idx = landmark_candidates(f, t0, t_end, P.ppm, window(span))
+        a, fa.anchor_score = landmark_candidates(f, t0, t_end, P.ppm, window(span))
+        fa.anchor_idx = a
         fa.n_anchors = len(a)
         fa.anchor_w = landmark_weights(f["rt"].values[a], (f["rt_max"] - f["rt_min"]).values[a])
         if len(a) < MIN_LANDMARKS:
@@ -565,7 +567,7 @@ def summary_table(res: AlignResult) -> pd.DataFrame:
     for s, fa in res.files.items():
         sh = fa.warp.shift(fa.warp.native)
         c = fa.check or {}
-        rows.append(dict(file=s, role=fa.role, n_anchors=fa.n_anchors, n_matched=fa.diag.n, match_vs_median=fa.match_ratio,
+        rows.append(dict(file=s, role=fa.role, n_anchors=fa.n_anchors, anchor_min_score=fa.anchor_score, n_matched=fa.diag.n, match_vs_median=fa.match_ratio,
                          n_inlier=fa.diag.n_inlier, max_abs_shift_s=60 * float(np.max(np.abs(sh))) if len(sh) else 0.0,
                          shift_range_s=60 * float(np.ptp(sh)) if len(sh) else 0.0, shift_rate_s=fa.rate_s,
                          uncertainty_s=60 * float(np.median(fa.half)) if fa.half is not None else np.nan,

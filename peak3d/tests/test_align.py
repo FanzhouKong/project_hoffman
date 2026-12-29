@@ -528,11 +528,42 @@ def test_small_neighbours_do_not_cost_a_landmark():
     f = f[(f["rt"] > 0.5) & (f["rt"] < T - 0.5)].reset_index(drop=True)
     small, rival = f.iloc[:10].assign(rt=f["rt"] + 0.2, height=2e5), f.iloc[10:20].assign(rt=f["rt"] + 0.2, height=5e5)
     g = pd.concat([f, small, rival], ignore_index=True)
-    got = set(landmark_candidates(g, 0.0, T, 5.0, 0.5))
+    got = set(landmark_candidates(g, 0.0, T, 5.0, 0.5)[0])
     assert set(range(10)) <= got and not set(range(10, 20)) & got
     assert not set(range(len(f), len(g))) & got
     g["flags"] = np.where(np.arange(len(g)) < 5, "persistent", "")            # background ions never are
-    assert not set(range(5)) & set(landmark_candidates(g, 0.0, T, 5.0, 0.5))
+    assert not set(range(5)) & set(landmark_candidates(g, 0.0, T, 5.0, 0.5)[0])
+
+
+def test_landmarks_have_a_high_score_unless_the_file_has_too_few():
+    from peak3d.landmarks import LM_ENOUGH, landmark_candidates
+    f = _file(_truth(1500, seed=4), lambda t: t).reset_index(drop=True)
+    rng = np.random.default_rng(4)
+    f["score"] = np.where(rng.random(len(f)) < 0.6, 0.95, 0.6)
+    a, score = landmark_candidates(f, 0.0, T, 5.0, 0.5)
+    assert score == 0.9 and len(a) >= LM_ENOUGH and (f["score"].values[a] >= 0.9).all()
+    kept = np.flatnonzero(f["score"].values >= 0.7)                  # a run that keeps features from 0.7: the same landmarks
+    b, _ = landmark_candidates(f.iloc[kept].reset_index(drop=True), 0.0, T, 5.0, 0.5)
+    assert np.array_equal(kept[b], a)
+    few = f.assign(score=np.where(np.arange(len(f)) % 100 == 0, 0.95, 0.75))        # hardly a good peak: down to 0.7
+    c, score = landmark_candidates(few, 0.0, T, 5.0, 0.5)
+    assert score == 0.7 and len(c) >= LM_ENOUGH
+    c, score = landmark_candidates(f.iloc[:20], 0.0, T, 5.0, 0.5)    # next to nothing in the file: all there is
+    assert score == 0.0 and len(landmark_candidates(f.iloc[:0], 0.0, T, 5.0, 0.5)[0]) == 0
+
+
+def test_the_score_features_are_kept_from_does_not_move_the_correction():
+    truth, W = _truth(1500, seed=12), _warps()
+    feats = {k: _file(truth, W[k], n_decoy=300, seed=i) for i, k in enumerate(W)}
+    for i, f in enumerate(feats.values()):
+        rng = np.random.default_rng(i)
+        f["score"] = np.where(rng.random(len(f)) < 0.5, 0.95, rng.uniform(0.5, 0.9, len(f)))
+    grids = {k: GRID for k in W}
+    kept = {k: f[f["score"] >= 0.75].reset_index(drop=True) for k, f in feats.items()}
+    A, B = align_run(feats, grids, AlignParams()), align_run(kept, grids, AlignParams())
+    assert A.medoid == B.medoid
+    for k in W:
+        assert np.allclose(A.files[k].warp.corr, B.files[k].warp.corr, atol=1e-6)
 
 
 def test_dropping_small_peaks_does_not_move_the_correction():

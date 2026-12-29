@@ -33,10 +33,12 @@ Orbitrap baseline the cell noise sets the scale; on a zig-zagging background ion
 does; and a narrow spike loses more height to the smoothing than a peak of the expected width.
 
 **RT correction from the data itself.** No internal standards. The correction rests on each file's landmarks (`landmarks.py`;
-"anchors" in the output files): of 40 equal stretches of the run the 60 tallest monoisotopic peaks each (S/N >= 3, >= 4 scans, not on a
-persistent ion) that cannot be mistaken for another one, i.e. at least 3 x as tall as any other peak of their m/z within the
-search window. A small peak next to a tall one therefore never costs the tall one its place, and small peaks have no say
-in the correction. A medoid file defines the output RT axis; every other file gets the shift curve its landmarks agree on.
+"anchors" in the output files): of 40 equal stretches of the run the 100 tallest monoisotopic peaks each (score >= 0.9, S/N >= 3, >= 4 scans, not
+on a persistent ion) that cannot be mistaken for another one, i.e. at least 3 x as tall as any other peak of their m/z (and
+score) within the search window. Peaks of a high score lie much closer to the same peaks of the other files than poorer ones,
+also at equal S/N, and since they are picked whatever `--min-score` is up to 0.9, that option does not move the correction. A file
+with fewer than 300 such landmarks takes them from score 0.8, else 0.7, else from all its peaks (`anchor_min_score`
+says which). A small peak next to a tall one never costs the tall one its place, and small peaks have no say in the correction. A medoid file defines the output RT axis; every other file gets the shift curve its landmarks agree on.
 The shift is modelled as a process along the run that mostly changes little and rarely jumps; a landmark says "the shift here
 is d, give or take its scatter, unless I am a miss", with every partner of its m/z in the window (10 % of the run, 0.3 to 4 min)
 considered, and all possible curves are weighed at once on a time x shift grid (forward-backward; the median of the
@@ -240,7 +242,7 @@ Options: `--ppm 5`, `--rt-tol-max 0.25`, `--min-score 0.5`, `--min-presence 2`, 
 | `features/<stem>.tsv` | per-file features: mz, rt, rt_apex, height, area, area_bsub, rt_min, rt_max, scans, n_scans, n_gaps, fwhm, asym, mz_sd_ppm, baseline (where the bounds walk stopped), baseline_lo, noise (cell floor, used in the S/N), snr, prominence_rel, persistence, gauss_r2, ridge_ratio, background_ratio, far_level, tv_ratio, n_valleys, tv_excess, noise_i (sigma at the apex under the file's noise law), iso_offset, charge, iso_parent, iso_ratio, score_rule, score_model, score, flags, rt_corr, rt_min_corr, rt_max_corr, is_anchor, group_id, group_kept, compound_id, role |
 | `features/<stem>.params.json` | every per-file estimated parameter, counts and stage timings |
 | `rt_correction/<stem>.tsv` | the warp: scan, rt_native, rt_corr |
-| `rt_correction/summary.tsv` | per file: role, n_anchors (its landmarks), n_matched (with a partner in the study near the curve) and that relative to the median file (flag few_anchors_matched below 0.8, shown first), n_inlier (on the curve), largest shift and range of the shift (s), shift_rate_s (how fast its shift was found to change, s in one minute), uncertainty_s (median 68 % half-width of the correction), MAD of the matched landmarks before/after (s), m/z offset and its coarse part (ppm), check_n clear peaks and their mean deviation from the other files before / after (s), flag (rt_residual_high, shown first: that deviation stays >= 4 x the study's median and >= 2 scans, with >= 8 files checked; the file's retention changed in a way the correction could not follow) |
+| `rt_correction/summary.tsv` | per file: role, n_anchors (its landmarks), anchor_min_score (the quality score they had to have: 0.9, lower in a file with few good peaks), n_matched (with a partner in the study near the curve) and that relative to the median file (flag few_anchors_matched below 0.8, shown first), n_inlier (on the curve), largest shift and range of the shift (s), shift_rate_s (how fast its shift was found to change, s in one minute), uncertainty_s (median 68 % half-width of the correction), MAD of the matched landmarks before/after (s), m/z offset and its coarse part (ppm), check_n clear peaks and their mean deviation from the other files before / after (s), flag (rt_residual_high, shown first: that deviation stays >= 4 x the study's median and >= 2 scans, with >= 8 files checked; the file's retention changed in a way the correction could not follow) |
 | `rt_correction/anchors.tsv` | every matched landmark with its residual before/after correction, its weight (probability of being on the curve) and whether it is on it |
 | `qc/` | drift curves, residual histograms, landmark fits, presence histogram, `holdout.tsv` |
 | `params.json` | resolved parameters, versions, medoid, tolerances, stage times |

@@ -1,7 +1,7 @@
 """Retention-time landmarks and the shift curve they give each file.
 
-The correction of a file rests on its landmarks: the tallest peaks along its run that cannot be mistaken for another one
-(landmark_candidates). A peak is ambiguous only when another peak of its m/z nearby is tall enough to be taken for it; a
+The correction of a file rests on its landmarks: the tallest peaks of a high quality score along its run that cannot be
+mistaken for another one (landmark_candidates). A peak is ambiguous only when another peak of its m/z nearby is tall enough to be taken for it; a
 small one next to it does not matter.
 
 The shift along a run is a process that mostly changes little and rarely jumps. A landmark says "the shift here is d, give or
@@ -25,9 +25,11 @@ import numpy as np
 from .anchors import _clusters
 from .warp import MIN_SLOPE, TableWarp, _pairs, mad
 
+LM_SCORES = (0.9, 0.8, 0.7, 0.0)   # quality score a landmark needs: the first of these that gives the file LM_ENOUGH of them
+LM_ENOUGH = 300            # with fewer, files whose good peaks were thinned out aligned clearly worse than with a lower score
 LM_SNR, LM_SCANS = 3.0, 4  # a landmark: monoisotopic, not on a persistent ion, S/N and scans at least these ...
 LM_DOMINANT = 3.0          # ... and this many times the height of any other peak of its m/z within the window
-LM_BINS, LM_PER_BIN = 40, 60   # the tallest of each stretch of the run
+LM_BINS, LM_PER_BIN = 40, 100  # the tallest of each stretch of the run
 MIN_LANDMARKS = 15         # a file with fewer is flagged anchor_poor and cannot be the reference
 MIN_PAIRS = 8              # a curve needs this many landmarks with a partner; below, one shift or none
 CO_ELUTING = 0.5           # n landmarks that elute together count as n ** CO_ELUTING
@@ -60,18 +62,31 @@ def _tallest(b, h, k):
 
 
 def landmark_candidates(f, t0, t_end, ppm, W):
-    """rows of f (a file's feature table) that are its landmarks, ascending: of each of LM_BINS stretches of the run the
-    LM_PER_BIN tallest that dominate their m/z (2 x ppm) within W. The ends of the run (two peak widths) are left out: the
-    solvent front and what the wash releases do not travel with the column's drift"""
+    """rows of f (a file's feature table) that are its landmarks, ascending, and the quality score they were required to have.
+    Peaks of a high score lie much closer to the same peaks of the other files, also at equal S/N, and are there whatever
+    score the run keeps features from; a lower one is accepted only in a file that has too few of them"""
+    for score in LM_SCORES:
+        a = _landmarks_from(f, score, t0, t_end, ppm, W)
+        if len(a) >= LM_ENOUGH:
+            break
+    return a, score
+
+
+def _landmarks_from(f, score, t0, t_end, ppm, W):
+    """among the peaks of at least this score: of each of LM_BINS stretches of the run the LM_PER_BIN tallest that dominate
+    their m/z (2 x ppm) within W. The ends of the run (two peak widths) are left out: the solvent front and what the wash
+    releases do not travel with the column's drift"""
+    row = np.flatnonzero(f["score"].values >= score)
+    if not len(row):
+        return row
+    f = f.iloc[row]
     mz, rt, h = f["mz"].values, f["rt"].values, f["height"].values
-    if not len(f):
-        return np.zeros(0, np.int64)
     top = h >= np.quantile(h, 0.9)
     E = max(2 * float(np.median((f["rt_max"] - f["rt_min"]).values[top])), 0.02 * (t_end - t0))
     ok = np.flatnonzero((f["iso_offset"].values == 0) & (f["snr"].values >= LM_SNR) & (f["n_scans"].values >= LM_SCANS)
                         & ~_persistent(f) & (rt >= t0 + E) & (rt <= t_end - E))
     if not len(ok):
-        return ok
+        return row[ok]
     b = np.clip(((rt[ok] - t0) / max(t_end - t0, 1e-9) * LM_BINS).astype(int), 0, LM_BINS - 1)
     k = _tallest(b, h[ok], 3 * LM_PER_BIN)          # ambiguity is judged on the tallest only (speed)
     c, b = ok[k], b[k]
@@ -81,7 +96,7 @@ def landmark_candidates(f, t0, t_end, ppm, W):
     np.maximum.at(rival, i[m], h[j[m]])
     keep = h[c] >= LM_DOMINANT * rival
     c, b = c[keep], b[keep]
-    return np.sort(c[_tallest(b, h[c], LM_PER_BIN)])
+    return np.sort(row[c[_tallest(b, h[c], LM_PER_BIN)]])
 
 
 def landmark_weights(rt, width):
