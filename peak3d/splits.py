@@ -17,12 +17,35 @@ whole peak into that row in every other file. Two real isomers look alike in one
   (the share of split files among the picks of rows with a side row, over the pairs called one compound, repeated until
   it stays the same).
 
+A second way to the same answer needs no odds, and also finds pieces that come often, such as the tail of a wide peak or
+its jagged top (flank). The traces of all files are laid over each other, each scaled to its own top:
+  the mean of all files falls from a's apex past b without rising again           BUMP
+  so does the mean of the files where both were picked: a second compound of a few samples has its valley at the same
+  place in each of them, a drop of the intensity does not                         BUMP_PICKED
+  (b picked in a single file: nothing to compare, so b must lie on a's own peak)  SINGLE, in widths of a
+  the valleys are lower than two peaks can leave                                  as above
+Some files where the second piece lies elsewhere, or is only ripple, can blur the peak of a second compound in that mean.
+So the half of the files in which b lies closest to its usual RT is also looked at alone: b stays a row when it comes
+back at a steady time and that half shows a peak there                            STEADY_FILES, STEADY, BUMP_STEADY
 In a file with two pieces the row keeps the higher one, over the RT range of both and with the sum of their areas."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import pandas as pd
+from numba import njit
 
+from .io import _lower_bound
+
+BUMP = 1.05              # height reached past the valley over the valley, 1 on a falling flank; all files
+BUMP_PICKED = 1.1        # the files where both are picked
+SINGLE = 0.6
+STEADY_FILES = 10        # files with both picked; in fewer, picks that lie together by chance show a peak of their own
+STEADY = 0.3             # median distance of b's picks from their median RT, in widths of a
+BUMP_STEADY = 1.35
+POINTS = 41              # of a trace, from one peak width before the first of the two rows to one after the second
+MIN_FILES = 10
 MAX_Z = 6.0              # a deviation counts as at most this many sd: beyond it only says "elsewhere"
 _FWHM_K = 4.0 * np.log(2.0)
 
@@ -128,7 +151,94 @@ def one_compound(X: pd.DataFrame):
     return shape & (odds < 0), odds, rate
 
 
-def join_split_rows(gid, A: pd.DataFrame, cons, ppm_tol: float, dt: float):
+@njit(cache=True, nogil=True)
+def _traces(off, mz, inten, rt, p_mz, lo, hi, ppm_tol):
+    """the ion's smoothed trace in one file at POINTS places from lo to hi, per pair, over its own top"""
+    out = np.zeros((len(p_mz), POINTS), np.float32)
+    for i in range(len(p_mz)):
+        a, b = np.searchsorted(rt, lo[i]), np.searchsorted(rt, hi[i])
+        a, b = max(a - 1, 0), min(b + 1, len(rt))
+        if b - a < 4:
+            continue
+        y = np.zeros(b - a)
+        low, high = p_mz[i] * (1 - ppm_tol * 1e-6), p_mz[i] * (1 + ppm_tol * 1e-6)
+        for s in range(a, b):
+            j = _lower_bound(mz, off[s], off[s + 1], low)
+            while j < off[s + 1] and mz[j] <= high:
+                y[s - a] = max(y[s - a], inten[j])
+                j += 1
+        z = y.copy()
+        for s in range(len(y)):
+            z[s] = 0.25 * y[max(s - 1, 0)] + 0.5 * y[s] + 0.25 * y[min(s + 1, len(y) - 1)]
+        v = np.interp(np.linspace(lo[i], hi[i], POINTS), rt[a:b], z)
+        if v.max() > 0:
+            out[i] = v / v.max()
+    return out
+
+
+def bump(y, p: int, q: int, h: int) -> float:
+    """walking the trace y from the main row's place p to the side row's q and h points on: the height reached past the
+    lowest point between the two, over that point"""
+    z = y[p:q + h + 1] if q >= p else y[max(q - h, 0):p + 1][::-1]
+    k = int(np.argmin(z[:abs(q - p) + 1]))
+    return float(z[k:].max() / max(z[k], 1e-6))
+
+
+def flank(X: pd.DataFrame, gid, A, cons, n_files: int, ppm_tol: float, load, cores: int = 1) -> np.ndarray:
+    """which pairs of evidence() are one compound because the side row is a piece of the main row's flank. load(k) gives
+    file k as (cloud, RT of its scans on the corrected axis, function m/z, RT -> m/z on the file's own scale)"""
+    out = np.zeros(len(X), bool)
+    n_b = np.bincount(np.asarray(gid, np.int64), minlength=len(cons["mz"]))
+    look = np.flatnonzero(X["dip"].to_numpy(float) > 0.5)
+    if n_files < MIN_FILES or not len(look):
+        return out
+    a, b = X["a"].to_numpy(np.int64)[look], X["b"].to_numpy(np.int64)[look]
+    width = pd.Series(A["fwhm"].to_numpy(float)).groupby(np.asarray(gid)).median()
+    w = np.nan_to_num(width.reindex(a).to_numpy(float))
+    w = np.clip(w, 0.015, None)
+    g_rt, g_mz = np.asarray(cons["rt"], float), np.asarray(cons["mz"], float)
+    lo, hi = np.minimum(g_rt[a], g_rt[b]) - w, np.maximum(g_rt[a], g_rt[b]) + w
+    file = A["file"].to_numpy(np.int64)
+    has = np.unique(np.asarray(gid, np.int64) * n_files + file)
+    both = np.isin(a[:, None] * n_files + np.arange(n_files), has) & np.isin(b[:, None] * n_files + np.arange(n_files), has)
+
+    # the files where b's pick lies closest to its usual place, for the rows that come back at a steady time
+    at = np.full(both.shape, np.nan)
+    o, off, rt = np.argsort(gid, kind="stable"), np.r_[0, np.cumsum(n_b)], A["rt"].to_numpy(float)
+    for i, g in enumerate(b):
+        picks = o[off[g]:off[g + 1]]
+        at[i, file[picks]] = rt[picks]
+    at[~both] = np.nan
+    steady, place_b = np.zeros(both.shape, bool), g_rt[b].copy()
+    for i in np.flatnonzero(both.sum(axis=1) >= STEADY_FILES):
+        away = np.abs(at[i] - np.nanmedian(at[i]))
+        if np.nanmedian(away) < STEADY * w[i]:
+            steady[i, np.argsort(away, kind="stable")[:(both[i].sum() + 1) // 2]] = True      # nan sorts last
+            place_b[i] = np.nanmedian(at[i])
+
+    def one(k):
+        cloud, rt, own_mz = load(k)
+        return _traces(cloud.off, cloud.mz, cloud.inten, np.asarray(rt, np.float64), own_mz(g_mz[b], g_rt[b]), lo, hi,
+                       float(ppm_tol))
+
+    every, picked, half = (np.zeros((len(a), POINTS)) for _ in range(3))
+    with ThreadPoolExecutor(max(1, min(cores, n_files, 16))) as pool:
+        for k, y in enumerate(pool.map(one, range(n_files))):
+            every += y
+            picked += y * both[:, k, None]
+            half += y * steady[:, k, None]
+    place = lambda r: np.clip(np.round((r - lo) / (hi - lo) * (POINTS - 1)).astype(int), 0, POINTS - 1)
+    p, q, q_half = place(g_rt[a]), place(g_rt[b]), place(place_b)
+    h = np.maximum(np.round(0.35 * w / (hi - lo) * (POINTS - 1)).astype(int), 1)
+    for i in range(len(a)):
+        out[look[i]] = (every[i].max() > 0 and bump(every[i], p[i], q[i], h[i]) < BUMP
+                        and (abs(g_rt[a[i]] - g_rt[b[i]]) < SINGLE * w[i] if n_b[b[i]] == 1 else
+                             bump(picked[i], p[i], q[i], h[i]) < BUMP_PICKED)
+                        and not (steady[i].any() and bump(half[i], p[i], q_half[i], h[i]) >= BUMP_STEADY))
+    return out
+
+
+def join_split_rows(gid, A: pd.DataFrame, cons, ppm_tol: float, dt: float, n_files: int = 0, load=None, cores: int = 1):
     """(new dense gid of every pick, keep mask, A with the kept picks' range and area widened, table of the joined rows,
     split rate). keep is False for the lower piece of a peak split in a file: it belongs to the row but the row's value
     in that file is the higher piece's."""
@@ -136,6 +246,8 @@ def join_split_rows(gid, A: pd.DataFrame, cons, ppm_tol: float, dt: float):
     keep = np.ones(len(gid), bool)
     X = evidence(gid, A, cons, ppm_tol, dt)
     joined, odds, rate = one_compound(X)
+    if load is not None and len(X):
+        joined = joined | flank(X, gid, A, cons, n_files, ppm_tol, load, cores)
     X = X.assign(log_odds=odds)[joined].sort_values(["b", "log_odds", "a"], kind="stable").drop_duplicates("b")
     if not len(X):
         return gid.astype(np.int32), keep, A, X.reindex(columns=[*X.columns, "group_id", "mz", "rt", "rt_side", "n_b"]), rate

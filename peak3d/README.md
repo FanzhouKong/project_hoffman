@@ -80,6 +80,15 @@ together with the decisions. In a split file the row takes the higher piece's he
 On the benchmark (all rules on the same picks) known compounds with a second row went from 2,467 to 2,235, known compounds
 found from 47,798 to 47,774, and 16 of 2,845 pairs of real isomers ended in one row; a rule with fixed limits joined 26 of
 these pairs, the valley test alone 229. The step takes 2 to 3 s on 220 to 270 files.
+
+Pieces that come often (the tail of a wide peak, a jagged top) look like a second compound to that test. With at least ten
+files the traces of all files are therefore also laid over each other, each scaled to its own top (`flank` in `splits.py`).
+The side row is joined when the mean trace falls past it without a peak of its own, in all files and in those where both
+were picked, and the valleys are lower than two peaks can leave. It stays a row when it comes back at a steady time and the
+files in which it does show a peak there. A piece picked in a single file is joined only within 0.6 peak widths.
+On the benchmark this second test took 3 of 48,839 known compounds out of the table and put 4 more of the 2,845 pairs of real
+isomers into one row; it adds 3 to 6 s on 200 to 223 files.
+
 Missing cells are gap-filled from the raw centroids on each file's native axis.
 
 **Intensity-dependent noise model.** The cell noise surface is the detection floor. On top of it every
@@ -234,7 +243,7 @@ Options: `--ppm 5`, `--rt-tol-max 0.25`, `--min-score 0.5`, `--min-presence 2`, 
 | `compounds.tsv` | one row per compound group: compound_id, base_group_id, mz_base, rt, n_members, n_kept, neutral_mass, members, roles, mz_members |
 | `compound_pairs.tsv` | every co-eluting pair tested: gid_a, gid_b, r_shape (EIC Pearson r over the shared files, height-weighted mean; median or pooled with `--compound-shape`), n_files_shape, r_int (log-height Pearson r across present files), n_files_int, relation (known adduct/13C difference), edge, mz_a, mz_b |
 | `presence_mask.tsv` | every group before the presence rule: 2 detected, 1 confirmed peak in the gap-filled chromatogram, 0 absent, per file |
-| `joined_rows.tsv` | side rows joined to the row whose split peak they were pieces of: group_id (the row they went to), mz, rt, rt_side (min), n_detected and n_side (files picked before joining), n_split (files with both pieces), log_odds (two compounds against one, < 0) |
+| `joined_rows.tsv` | side rows joined to the row whose split peak they were pieces of: group_id (the row they went to), mz, rt, rt_side (min), n_detected and n_side (files picked before joining), n_split (files with both pieces), log_odds (two compounds against one; >= 0 for a row joined because all files laid over each other show no peak there) |
 | `background_groups.tsv` | groups dropped as fluctuations of an ion that is always there: group_id, mz, rt, n_detected, n_unflagged, p_chance, reason (persistent, chance) |
 | `aligned_feature_area.tsv` | same layout with areas |
 | `filled_mask.tsv` | 1 where a value was gap-filled rather than detected |

@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from peak3d.grouping import chance_p, consensus
-from peak3d.splits import join_split_rows, valley_floor
+from peak3d.splits import flank, join_split_rows, valley_floor
 from peak3d.synth import Peak, make_cloud, write_mzml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -132,3 +132,65 @@ def test_end_to_end_dropout_in_one_file(tmp_path):
     assert np.isclose(area, two["area"].sum(), rtol=1e-4)
     j = pd.read_csv(out / "joined_rows.tsv", sep="\t")
     assert list(j["group_id"]) == [near["group_id"].iloc[0]] and j["n_split"].iloc[0] == 1
+
+
+class _Cloud:
+    def __init__(self, y):
+        self.off, self.mz, self.inten = np.arange(len(y) + 1), np.full(len(y), 300.0), np.asarray(y, float)
+
+
+def _flank(shape, both, rows=(1.0, 1.0 + 1.5 * W), n=20, side=None):
+    """pairs called one compound; shape(file, rt) = trace; both rows picked in the files `both`, the main row in all"""
+    t = np.arange(0.7, 1.4, DT)
+    A = pd.DataFrame([dict(g=0, file=f, rt=rows[0]) for f in range(n)] + [dict(g=1, file=f, rt=(side or {}).get(f, rows[1]))
+                                                                        for f in both])
+    A["fwhm"] = W
+    cons = dict(mz=np.full(2, 300.0), rt=np.array(rows))
+    X = pd.DataFrame(dict(a=[0], b=[1], dip=[1.0]))
+    return bool(flank(X, A["g"].to_numpy(), A, cons, n, 5.0, lambda k: (_Cloud(shape(k, t)), t, lambda mz, rt: mz), 2)[0])
+
+
+def _g(t, at, h=1e6, w=W):
+    return h * np.exp(-4 * np.log(2) * ((t - at) / w) ** 2)
+
+
+def _tail(t):
+    return _g(t, 1.0) + np.where(t > 1.0, 5e5 * np.exp(-(t - 1.0) / .05), 0)
+
+
+def test_tail_picked_again_and_again_is_joined():
+    rng = np.random.default_rng(1)
+    dips = {f: 1.0 + rng.uniform(.8, 1.4) * W for f in range(9)}        # a drop at another time in each file
+
+    def shape(f, t):
+        y = _tail(t)
+        return np.where(np.abs(t - dips[f]) < .6 * DT, .3 * y, y) if f in dips else y
+    assert _flank(shape, range(9))
+
+
+def test_second_compound_of_a_few_samples_stays():
+    assert not _flank(lambda f, t: _g(t, 1.0) + (_g(t, 1.0 + 1.5 * W, 8e5) if f < 3 else 0), range(3))
+
+
+def test_second_compound_seen_in_all_files_stays():
+    assert not _flank(lambda f, t: _g(t, 1.0) + _g(t, 1.0 + 1.5 * W, 3e5), range(1))
+
+
+def test_drop_in_a_single_file_is_joined():
+    shape = lambda f, t: np.where((f == 4) & (np.abs(t - 1.0 - W) < 1.1 * DT), .2, 1.0) * _tail(t)
+    near = (1.0, 1.0 + .5 * W)
+    assert _flank(shape, [4], near)
+    assert not _flank(shape, [4])                                        # further off than a drop in one peak can be
+    assert not _flank(shape, [4], near, n=6)                             # too few files to lay over each other
+
+
+def test_second_compound_blurred_by_other_files_stays():
+    """steady second peak in most of the files with both picked; in the others the tail is picked elsewhere"""
+    rows, n = (1.0, 1.0 + 1.5 * W), 40
+
+    def shape(f, t):
+        y = _g(t, 1.0) + np.where(t > 1.0, 7e5 * np.exp(-(t - 1.0) / .08), 0)
+        return _g(t, 1.0) + _g(t, rows[1], 6e5) if f < 8 else y
+    side = {f: rows[1] + (0.0 if f < 8 else (-1) ** f * .02) for f in range(14)}
+    assert not _flank(shape, range(14), rows, n, side)
+    assert _flank(lambda f, t: shape(39, t), range(14), rows, n, side)       # the same picks on a bare tail

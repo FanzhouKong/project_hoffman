@@ -413,7 +413,12 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
     pieces = None        # m/z, RT and unflagged picks of the joined rows
     if N > 2:
         n_clear = np.bincount(gid[~A["persistent"].values.astype(bool)], minlength=G)
-        gid_all, whole, A_all, joined, split_rate = join_split_rows(gid, A, cons, res.ppm_tol, dt_med)
+
+        def load(k):
+            fa = res.files[stems[k]]
+            own = lambda mz, rt: mz / (1.0 - fa.mz_offset_at(np.interp(rt, fa.warp.corr, fa.warp.native)) * 1e-6)
+            return Cloud.load_npz(Path(cache_dir) / f"{stems[k]}.npz"), fa.warp.corr, own
+        gid_all, whole, A_all, joined, split_rate = join_split_rows(gid, A, cons, res.ppm_tol, dt_med, N, load, args.cores)
         write_tsv(joined[["group_id", "mz", "rt", "rt_side", "n_a", "n_b", "both", "log_odds"]].rename(
             columns={"n_a": "n_detected", "n_b": "n_side", "both": "n_split"}), output / "joined_rows.tsv", "%.6g",
             text_formats=MZ_TEXT)
