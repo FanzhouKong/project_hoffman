@@ -209,6 +209,35 @@ def check_fragments(page, save: Path):
     print(f"fragments: {idle} Lit: {', '.join(f'{s} {f}' for s, f in seen)}", flush=True)
 
 
+def check_probability(page, save: Path):
+    """a run judged by the network opens with the features of 0.90 and above; the chip shows all of them and back, the
+    field beside it follows, and Clear filters shows all"""
+    chip = page.locator(".sure-chip")
+    if not chip.count():
+        print("peak probability: not in this run", flush=True)
+        return
+    field = page.get_by_label("Peak probability from")
+    listed = page.locator("span", has_text=re.compile(r"^[\d,.\s]+ of [\d,.\s]+ features")).first
+
+    def state(on, value):
+        n, total = (int(re.sub(r"\D", "", x)) for x in listed.text_content().split(" features")[0].split(" of "))
+        got = chip.get_attribute("aria-pressed"), field.input_value()
+        if got != (str(on).lower(), value) or (not on and n != total) or n > total:
+            page.screenshot(path=str(save / "probability_failed.png"))
+            fail(f"peak probability: chip and field {got}, {n} of {total} listed")
+        return n, total
+    first = state(True, "0.90")
+    chip.click()
+    state(False, "")
+    chip.click()
+    if state(True, "0.90") != first:
+        fail("peak probability: the list differs after switching twice")
+    page.get_by_role("button", name="Clear filters").click()
+    state(False, "")
+    page.locator(".sure-chip").click()
+    print(f"peak probability: opens with {first[0]} of {first[1]} features", flush=True)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True, help="the app's link, with its token")
@@ -235,6 +264,7 @@ def main(argv=None):
             page.screenshot(path=str(a.save / "open_failed.png"))
             fail(f"opening {results} in the app: {e}")
         page.screenshot(path=str(a.save / "features.png"))
+        check_probability(page, a.save)
         check_fragments(page, a.save)
         # the toolbar: the listed rows as a table, their candidates as JSON
         t = download(page, page.get_by_role("button", name="Download table").click, a.save, "Download table")

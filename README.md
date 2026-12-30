@@ -14,7 +14,7 @@ This repository holds two things:
 Mosa is the app for `peak3d`: the same program, with a window and a browser interface.
 
 Download the file for your computer from the current release,
-[Mosa v1.5.5](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.5.5) (all releases:
+[Mosa v1.6.0](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.6.0) (all releases:
 [releases page](https://github.com/FanzhouKong/project_hoffman/releases)). Nothing else to install.
 
 | Computer | File | Start |
@@ -229,13 +229,20 @@ equivalent command shown), runs peak3d with live progress, and opens the results
 ordinary `peak3d process` subprocesses, so results are identical to the command line. `peak3d report OUT`
 rebuilds `report.html` for an existing output.
 
+**Peak probability** (since 1.6.0, studies of ten or more files). A small neural network looks at the traces of all files
+of every feature and says how sure it is that there is a real peak, from 0 to 1. Clear noise is left out of the table;
+for the rest the value stands in the list, on the chromatogram and in the tables (`peak_probability`). The Features tab
+opens with the features of 0.90 and above: the button **Peak probability ≥ 0.90** beside the filters shows the others
+too, and the two fields above it take any other limits. **Download table** and **Download candidates** save what the list
+shows; the **Download** menu's tables hold every feature. Smaller studies have no such value and list everything.
+
 The Features tab shows what each feature is within its compound group: `M+1` a confirmed isotope, `M+1?` a
 possible one (m/z and RT fit a 13C step from a stronger feature, but the peak shapes did not confirm it), a named
 ion such as `[M+Na]+`, or `Δ -57.0215`, the m/z difference to the group's base ion when no relation names it. The
 Feature group column's button lists only that group's features (the adducts, fragments, multimers and isotopes of
 one compound, `compound_id` in the tables); the same button sits in the feature's header. **Clear filters**, next
-to the filter chips, removes every filter at once (the m/z or #id search, the m/z and RT windows, the chips, the
-stars and the feature group).
+to the filter chips, removes every filter at once (the m/z or #id search, the m/z, RT and peak-probability
+windows, the chips, the stars and the feature group).
 
 **Fragment structures.** With a library match selected, point at a peak in the head-to-tail plot (measured or
 library): the piece of the candidate's structure it corresponds to lights up in the drawing, with its ion formula and

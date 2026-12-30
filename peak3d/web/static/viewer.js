@@ -269,6 +269,8 @@
     // the run's halogen check: 0 not tested, 1 no, 2 possible, 3 halogen; and the best hypothesis's name
     hal(g) { return this.a.g_hal ? this.a.g_hal[g] : 0; }
     halHint(g) { return this.a.g_halhint && this.h.halogen_names ? this.h.halogen_names[this.a.g_halhint[g]] || "" : ""; }
+    // the network's probability that the row is a peak (NaN: not judged, or a run without it)
+    prob(g) { return this.a.g_prob ? this.a.g_prob[g] : NaN; }
     eic(g) {
       const k = this.eicAt.get(g);
       if (k == null) return null;
@@ -309,6 +311,7 @@
     "rt_sd_s", "iso_offset", "charge"];
   const COMPOUND_COLS = ["compound_id", "role", "neutral_mass", "is_base", "n_members", "possible_isotope"];
   const HAL_COLS = ["possible_halogen", "halogen_pattern"];
+  const PROB_COL = "peak_probability";
   const FILLED_COL = "gap_filled_files";
   const SAT_COL = "saturated_files";
   const HAL_TEXT = ["", "no", "maybe", "yes"];
@@ -341,7 +344,7 @@
     const head = TABLE_COLS.slice();
     if (fill) head.splice(at, 0, FILLED_COL);
     if (sat) head.splice(satAt, 0, SAT_COL);
-    const parts = [head.concat(R.cid ? COMPOUND_COLS : [], a.g_hal ? HAL_COLS : [], notes ? MS2_COLS : [], a.m_q ? R.stems : []).join("\t") + "\n"];
+    const parts = [head.concat(R.cid ? COMPOUND_COLS : [], a.g_hal ? HAL_COLS : [], a.g_prob ? [PROB_COL] : [], notes ? MS2_COLS : [], a.m_q ? R.stems : []).join("\t") + "\n"];
     let buf = [];
     for (const g of rows) {
       const row = [a.g_id[g], a.g_mz[g].toFixed(6), num(60 * a.g_rt[g], 2), num(60 * a.g_rt_min[g], 2), num(60 * a.g_rt_max[g], 2),
@@ -350,6 +353,7 @@
       if (sat) row.splice(satAt, 0, satFiles(g));
       if (R.cid) row.push(a.g_cid[g], R.role(g), num(a.g_nm[g], 6), a.g_base[g], a.g_nmem[g], R.isoq && R.isoq[g] ? `M+${R.isoq[g]}` : "");
       if (a.g_hal) row.push(HAL_TEXT[R.hal(g)] || "", R.halHint(g));
+      if (a.g_prob) row.push(num(R.prob(g), 4));
       if (notes) {
         const x = R.m2 ? R.annotation(g) : null, kc = R.ms2cAt.get(g), dj = R.id ? R.defHit(g) : null, b = dj != null ? R.hit(dj) : null;
         const named = x && !x.unknown;
@@ -471,13 +475,16 @@
     return { blob: new Blob(parts, { type: "application/json" }), n: lines.length, k };
   }
 
+  // the feature list opens with the rows the network is at least this sure of; the chip beside the filters shows the rest
+  const P_SURE = 0.9;
+
   // ---------------------------------------------------------------- viewer
   function mount(root, bundle, opts) {
     opts = opts || {};
     const R = new Results(bundle);
     const charts = [];
     const state = { tab: "overview", sel: null, sortKey: "max", sortDir: -1, query: "", mono: false, all: false, withEic: false, ppm: 10,
-      mzLo: "", mzHi: "", rtLo: "", rtHi: "", withMs2: false, identified: false, halogen: false, hit: null, autoSearched: false, copy: null,
+      mzLo: "", mzHi: "", rtLo: "", rtHi: "", pLo: R.a.g_prob ? fixed(P_SURE, 2) : "", pHi: "", withMs2: false, identified: false, halogen: false, hit: null, autoSearched: false, copy: null,
       starF: { red: false, blue: false, yellow: false }, cidF: null, skip: new Set(opts.skip || []) };
     let detailRefs = null, repaintRows = null;    // the Features page's detail parts and table, while it is shown
     let showSiblingsOf = null, clearCidF = null;  // the Features page's compound filter (list one compound's features)
@@ -572,8 +579,13 @@
     }
 
     // ---------------------------------------------------------------- features
+    const PROB_TIP = "How sure Mosa's neural network is that this row is a real peak, 0 to 1. It looks at the traces of all " +
+      "files together, not at intensity, m/z or retention time. Rows with a very low value were already left out of the table";
+    const probText = (g) => (isFinite(R.prob(g)) ? fixed(Math.min(R.prob(g), 0.999), 2) : "–");
+    let nDoubt = 0;                    // features that only the peak-probability window keeps out of the list
     function rows() {
       const a = R.a, out = [];
+      nDoubt = 0;
       const q = state.query.trim();
       let mzq = null, idq = null;
       if (/^#\d+$/.test(q)) idq = +q.slice(1);
@@ -581,6 +593,7 @@
       const bound = (v, d) => (v !== "" && isFinite(+v) ? +v : d);
       const mzLo = bound(state.mzLo, -Infinity), mzHi = bound(state.mzHi, Infinity);
       const rtLo = bound(state.rtLo, -Infinity), rtHi = bound(state.rtHi, Infinity);
+      const pLo = bound(state.pLo, -Infinity), pHi = bound(state.pHi, Infinity), pOn = a.g_prob && (pLo > -Infinity || pHi < Infinity);
       const starOn = STARS.some((c) => state.starF[c]);
       const onlyCid = state.cidF != null && R.cid;
       for (let g = 0; g < R.G; g++) {
@@ -595,11 +608,13 @@
         if (starOn && !R.stars(g).some((c) => state.starF[c])) continue;
         if (idq != null && a.g_id[g] !== idq) continue;
         if (mzq != null && Math.abs(a.g_mz[g] - mzq) / mzq * 1e6 > state.ppm) continue;
+        // the values are 32-bit (0.9 is stored as 0.89999998), hence the margin; a row that was not judged stays
+        if (pOn && (a.g_prob[g] < pLo - 1e-6 || a.g_prob[g] > pHi + 1e-6)) { nDoubt++; continue; }
         out.push(g);
       }
       const key = {
         id: a.g_id, mz: a.g_mz, rt: a.g_rt, ndet: a.g_ndet, nfill: a.g_nfill, max: a.g_max, cv: a.g_cv, iso: a.g_iso,
-        ms2: R.nms2, score: R.annScore, cmp: R.cid ? a.g_nmem : null, hal: a.g_hal,
+        ms2: R.nms2, score: R.annScore, cmp: R.cid ? a.g_nmem : null, hal: a.g_hal, prob: a.g_prob,
       }[state.sortKey];
       if (mzq != null) out.sort((p, r) => Math.abs(a.g_mz[p] - mzq) - Math.abs(a.g_mz[r] - mzq));
       else if (state.sortKey === "ident") {         // annotated first, by name; then the rest by best score
@@ -624,6 +639,21 @@
         c.addEventListener("click", () => { state[key] = !state[key]; features_refresh(); c.setAttribute("aria-pressed", String(state[key])); c.replaceChildren(...(state[key] ? [icon("check")] : []), label); });
         return c;
       };
+      // on when the page opens. It is the lower end of the peak-probability window, so chip and field always agree
+      const sureOn = () => state.pHi === "" && state.pLo !== "" && +state.pLo === P_SURE;
+      const sureChip = a.g_prob ? h("button.chip.state.sure-chip", { type: "button",
+        title: `Only features the neural network is at least ${fixed(P_SURE * 100, 0)} % sure are real peaks. Click to switch between these and all ${int(R.G)}` }) : null;
+      const paintSure = () => {
+        if (!sureChip) return;
+        sureChip.setAttribute("aria-pressed", String(sureOn()));
+        sureChip.replaceChildren(...(sureOn() ? [icon("check")] : []), `Peak probability ≥ ${fixed(P_SURE, 2)}`);
+      };
+      if (sureChip) sureChip.addEventListener("click", () => {
+        Object.assign(state, { pLo: sureOn() ? "" : fixed(P_SURE, 2), pHi: "" });
+        for (const k of ["pLo", "pHi"]) rangeIn[k].value = state[k];
+        scroller.scrollTop = 0;
+        features_refresh();
+      });
       const count = h("span.body-small.muted");
       // the compound filter: while it is on, the list holds one compound's features and nothing else applies
       const cidBox = h("span.cid-filter");
@@ -645,13 +675,13 @@
         b.addEventListener("click", () => { state.starF[c] = !state.starF[c]; b.setAttribute("aria-pressed", String(state.starF[c])); scroller.scrollTop = 0; features_refresh(); });
         return b;
       };
-      // one click back to every feature: the search, the m/z and RT windows, every chip, the stars and the feature-group
-      // filter (the m/z search tolerance and the sort stay); greyed out while nothing filters the list
-      const CHIPS = ["mono", "all", "withEic", "withMs2", "identified", "halogen"], WINDOWS = ["mzLo", "mzHi", "rtLo", "rtHi"];
+      // one click back to every feature: the search, the m/z, RT and probability windows, every chip, the stars and the
+      // feature-group filter (the m/z search tolerance and the sort stay); greyed out while nothing filters the list
+      const CHIPS = ["mono", "all", "withEic", "withMs2", "identified", "halogen"], WINDOWS = ["mzLo", "mzHi", "rtLo", "rtHi", "pLo", "pHi"];
       const filtering = () => state.query.trim() !== "" || WINDOWS.some((k) => state[k] !== "") || CHIPS.some((k) => state[k]) ||
         STARS.some((c) => state.starF[c]) || state.cidF != null;
       const clearBtn = h("button.btn.text.state.clear-filters", { type: "button",
-        title: "Clear every filter at once: the m/z or #id search, the m/z and RT windows, the chips, the stars and the feature group" },
+        title: "Clear every filter at once: the m/z or #id search, the m/z, RT and peak-probability windows, the chips, the stars and the feature group" },
         icon("close"), "Clear filters");
       clearBtn.addEventListener("click", () => {
         Object.assign(state, { query: "", cidF: null });
@@ -740,8 +770,9 @@
         features_refresh();
       };
       // the search settings and the filters sit above the feature list, so the detail columns start at the top
-      const filters = [idPanel, h("div.toolbar", searchField, ppmField, range("m/z", "mzLo", "mzHi", ""), range("RT", "rtLo", "rtHi", "s")),
-        h("div.toolbar", chip("mono", "Monoisotopic"), chip("all", "In every file"), R.h.eic ? chip("withEic", "With chromatograms") : null,
+      const filters = [idPanel, h("div.toolbar", searchField, ppmField, range("m/z", "mzLo", "mzHi", ""), range("RT", "rtLo", "rtHi", "s"),
+          a.g_prob ? range("Peak probability", "pLo", "pHi", "") : null),
+        h("div.toolbar", sureChip, chip("mono", "Monoisotopic"), chip("all", "In every file"), R.h.eic ? chip("withEic", "With chromatograms") : null,
           R.m2 ? chip("withMs2", "With MS2") : null, R.id ? chip("identified", "Annotated") : null,
           a.g_hal ? chip("halogen", "Possible halogen") : null, ...STARS.map(starChip), cidBox, clearBtn, h("span.spacer"), count, eicBtn, dl, dlc), skipRow];
       const mini = track(P3.plot.scatter(mapEl, {
@@ -753,18 +784,20 @@
       }));
 
       const COLS = [["id", "ID", true], ...(R.m2 ? [["score", "Score", true], ["ident", "Annotation", true]] : []),
-        ["mz", "m/z", true], ["rt", "RT (s)", true], ["width", "Width (s)", true], ["ndet", "Detected", true],
+        ["mz", "m/z", true], ["rt", "RT (s)", true], ["width", "Width (s)", true],
+        ...(a.g_prob ? [["prob", "Peak prob.", true]] : []), ["ndet", "Detected", true],
         ["nfill", "Gap-filled", true], ["max", "Max " + R.quant.toLowerCase(), true], ["cv", "CV", true], ["ion", "Ion", false],
         ...(a.g_hal ? [["hal", "Halogen", false]] : []),
         ...(R.cid ? [["cmp", "Feature group", true]] : []),
         ...(R.m2 ? [["ms2", "MS2", true]] : [])];
-      const DESC = new Set(["max", "ndet", "ms2", "score", "cmp", "hal"]);
+      const DESC = new Set(["max", "ndet", "ms2", "score", "cmp", "hal"]);         // the peak probability starts with the lowest: the doubtful rows first
       const thead = h("thead", h("tr", COLS.map(([k, label]) => {
         const th = h("th.sortable.r", { "data-k": k }, label);
         if (k === "ion" || k === "ident" || k === "hal") th.classList.remove("r");
         if (k === "ion") th.title = "What the feature is within its feature group (the ions of one compound): M+n an isotope (peak shape confirmed), M+n? a possible isotope (mass arithmetic only), a named ion, or Δ the m/z difference to the compound's base ion";
         if (k === "cmp") th.title = "Feature group (the ions of one compound) and its size; the button lists only that group's features";
         if (k === "hal") th.title = "The run's MS1 isotope check of each monoisotopic feature in its strongest file: the best hypothesis, with ? when only possible";
+        if (k === "prob") th.title = PROB_TIP;
         th.addEventListener("click", () => {
           if (state.sortKey === k) state.sortDir *= -1; else { state.sortKey = k; state.sortDir = DESC.has(k) ? -1 : 1; }
           features_refresh();
@@ -811,7 +844,7 @@
         const tr = h("tr", { "aria-selected": String(g === state.sel), "data-g": g },
           h("td.r.id-cell", R.stars(g).map((c) => h("span.star-ic.mini." + c, markIcon(c, true))), int(a.g_id[g])), ...(R.m2 ? [scoreCell(g), identCell(g)] : []),
           h("td.r", fixed(a.g_mz[g], 4)), h("td.r", fixed(R.rtS[g], 1)),
-          h("td.r", fixed((a.g_rt_max[g] - a.g_rt_min[g]) * 60, 1)), h("td.r", `${a.g_ndet[g]}/${R.N}`),
+          h("td.r", fixed((a.g_rt_max[g] - a.g_rt_min[g]) * 60, 1)), ...(a.g_prob ? [h("td.r.num", probText(g))] : []), h("td.r", `${a.g_ndet[g]}/${R.N}`),
           h("td.r", int(a.g_nfill[g])), h("td.r", sci(a.g_max[g])), h("td.r", isFinite(a.g_cv[g]) ? fixed(a.g_cv[g], 0) + "%" : "–"),
           ionCell(g), ...(a.g_hal ? [halCell(g)] : []), ...(R.cid ? [cmpCell(g)] : []), ...(R.m2 ? [h("td.r", R.nms2[g] ? int(R.nms2[g]) : "–")] : []));
         tr.addEventListener("click", () => select(g));
@@ -868,7 +901,9 @@
       function features_refresh() {
         list = rows();
         clearBtn.disabled = !filtering();
-        count.textContent = state.cidF != null ? `${int(list.length)} features of feature group #${int(state.cidF)}` : `${int(list.length)} of ${int(R.G)} features`;
+        paintSure();
+        count.textContent = state.cidF != null ? `${int(list.length)} features of feature group #${int(state.cidF)}` : `${int(list.length)} of ${int(R.G)} features` +
+          (nDoubt && state.query.trim() !== "" ? ` · ${int(nDoubt)} more outside the peak probability window` : "");
         if (state.cidF != null) {
           const x = h("button.chip.state.cmp-chip", { type: "button", "aria-pressed": "true", title: "Show all features again" }, icon("filter_list"), `Feature group #${int(state.cidF)}`, icon("close"));
           x.addEventListener("click", clearCid);
@@ -1087,6 +1122,7 @@
               x && x.unknown ? h("span.body-medium.id-best", h("i", "unknown"), " · set by you") : null),
           h("div.head-line",
             h("span.chip.static" + (all ? ".ok" : ".info"), icon(all ? "check_circle" : "info"), `Detected in ${a.g_ndet[g]} of ${R.N} files`),
+            isFinite(R.prob(g)) ? h("span.chip.static", { title: PROB_TIP }, `Peak probability ${probText(g)}`) : null,
             ionChip, baseChip, cmpBtn, nmChip, a.g_z[g] > 0 ? h("span.chip.static", `z = ${a.g_z[g]}`) : null,
             a.g_nfill[g] ? h("span.chip.static", `${a.g_nfill[g]} gap-filled`) : null,
             R.hal(g) === 3 ? h("span.chip.static.halogen", { title: "the run's MS1 isotope check; Show MS1 shows the pattern" }, icon("science"), `${hypName(R.halHint(g))} isotope pattern`) :
@@ -1604,7 +1640,7 @@
         const wholeNote = h("div.chrom-note");
         parts.push(h("div.chrom-tools", zb("zoom_in", "Zoom in", () => c.zoomBy(0.5)), zb("zoom_out", "Zoom out", () => c.zoomBy(2)), peakBtn, wholeBtn, readout), chartEl, wholeNote);
         const c = track(P3.plot.line(chartEl, Object.assign({
-          height: 250, vlines, xLabel: "Aligned RT (s)", yLabel: "Intensity", zoom: true, onView,
+          height: 250, vlines, badge: isFinite(R.prob(g)) ? `Peak probability ${probText(g)}` : "", xLabel: "Aligned RT (s)", yLabel: "Intensity", zoom: true, onView,
           xFmt: (v, d) => fixed(v, Math.min(d, 1)),
           label: (si) => c.spec.series[si].label,
           tip: (si, k) => {
@@ -1673,6 +1709,7 @@
         ["m/z spread", isFinite(a.g_ppm[g]) ? fixed(a.g_ppm[g], 2) + " ppm" : "–"],
         ["RT spread (SD)", isFinite(a.g_rtsd[g]) ? fixed(a.g_rtsd[g] * 60, 2) + " s" : "–"],
         ["Peak width", fixed((a.g_rt_max[g] - a.g_rt_min[g]) * 60, 1) + " s"],
+        ...(isFinite(R.prob(g)) ? [["Peak probability", probText(g)]] : []),
         ["Found by", `picker in ${a.g_ndet[g]}, confirmed by gap filling in ${a.g_nconf[g]}, filled in ${a.g_nfill[g]}`],
       ]));
       return parts;

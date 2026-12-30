@@ -243,7 +243,7 @@
       if (s.yDomain) [y0, y1] = s.yDomain;
       if (y1 <= y0) y1 = y0 + 1;
       const pad = (y1 - y0) * 0.06;
-      return [[x0, x1], [s.yZero === false ? y0 - pad : y0, y1 + pad]];
+      return [[x0, x1], [s.yZero === false ? y0 - pad : y0, y1 + pad * (s.badge ? 2.5 : 1)]];
     }
     draw() {
       if (!this.w) return;
@@ -333,6 +333,13 @@
         const narrow = this.w < 520;      // one short line on a narrow chart
         this.hint.textContent = this.view ? (narrow ? "Double-click: all · shift-drag: pan" : "Double-click to see everything · scroll to zoom · shift-drag to pan") :
           (narrow ? "Drag or scroll to zoom" : "Drag across to zoom (a box zooms intensity too) · scroll to zoom");
+      }
+      if (s.badge) {                    // one line about the whole chart, top right; domains() leaves it room
+        ctx.font = `600 13px ${P.font}`;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "top";
+        ctx.fillStyle = P.ink;
+        ctx.fillText(s.badge, b.x1 - 2, b.y0 + 4);
       }
       if (active >= 0 && s.label) {     // direct label on the active series, at its right end
         const r = s.series[active];

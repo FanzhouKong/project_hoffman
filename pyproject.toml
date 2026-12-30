@@ -41,5 +41,6 @@ version = { attr = "peak3d.__version__" }
 include = ["peak3d", "peak3d.*", "specdenoise", "asteroid_ms"]   # the MS2 denoising; the fragment annotation
 
 [tool.setuptools.package-data]
+"peak3d" = ["rownet.npz"]
 "peak3d.web" = ["static/*"]
 "asteroid_ms" = ["data/*.json", "LICENSE"]

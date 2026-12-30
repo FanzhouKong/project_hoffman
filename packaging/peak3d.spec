@@ -11,6 +11,7 @@ ROOT = os.path.dirname(SPECPATH)
 MAC, WIN = sys.platform == "darwin", os.name == "nt"
 
 datas = [(os.path.join(ROOT, "peak3d", "web", "static"), os.path.join("peak3d", "web", "static")),
+         (os.path.join(ROOT, "peak3d", "rownet.npz"), "peak3d"),
          (os.path.join(SPECPATH, "THIRD_PARTY_NOTICES.md"), ".")]
 datas += collect_data_files("psims") + collect_data_files("pyteomics")
 hiddenimports = (collect_submodules("peak3d", filter=lambda m: ".tests" not in m) + collect_submodules("psims")

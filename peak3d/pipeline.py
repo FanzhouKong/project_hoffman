@@ -26,6 +26,7 @@ from .estimate import (apply_scan_gains, estimate, parse_overrides, refit_after_
 from .gapfill import fill_file
 from .grouping import chance_p, consensus, group_features, merge_complementary
 from .splits import join_split_rows
+from . import copies, rownet
 from .isomers import clip_windows, proven_pairs, territories
 from .compounds import cluster_compounds, group_iso_parent as _group_iso_parent, write_compounds
 from .io import Cloud, load_cloud
@@ -82,6 +83,10 @@ def _warm_jit():
                       np.array([0.05]), 0.05, 0.0)
     from .gapfill import fill_file as _ff
     _ff(cloud, TableWarp.identity(cloud.rt), np.array([300.0]), np.array([0.5]), np.array([0.05]), 5.0)
+    seen = rownet.Rows(1)
+    seen.add(rownet.look(cloud, cloud.rt, [300.0], [0.5], 5.0, 0.05, [2e4]), [True],
+             rownet.course(cloud, cloud.rt, [300.0], [0.5], [2e4], 5.0, 0.05))
+    rownet.network(seen, rownet.load())
     # the halogen check runs in spawned workers too: its kernels (window sums, the M-dropout scan with a floor, the
     # composition balance) once here; a full test and a vote-only one, and a fit with the halogen hypotheses
     from . import halogen as _H
@@ -225,13 +230,17 @@ def _identity_result(feats, grids, dt_med, ppm):
 
 
 def _fill_one(job):
-    stem, cache_dir, native, corr, g_mz, g_rt, g_half, ppm_tol, miss_idx, threads, noise_ref, h_ref, fwhm_scans = job
+    stem, cache_dir, native, corr, g_mz, g_rt, g_half, ppm_tol, miss_idx, threads, noise_ref, h_ref, fwhm_scans, judged = job
     import numba
     numba.set_num_threads(max(1, int(threads)))
     cloud = Cloud.load_npz(Path(cache_dir) / f"{stem}.npz")
     warp = TableWarp(native, corr)
     h, a, c = fill_file(cloud, warp, g_mz, g_rt, g_half, ppm_tol, noise_ref, h_ref, fwhm_scans)
-    return stem, miss_idx, h, a, c
+    seen = None                # what the network is shown of this file, in the same pass over it: rownet.py
+    if judged is not None:
+        j_mz, j_rt, j_ppm, j_width, j_height = judged
+        seen = rownet.look(cloud, corr, *judged), rownet.course(cloud, corr, j_mz, j_rt, j_height, j_ppm, j_width)
+    return stem, miss_idx, h, a, c, seen
 
 
 def _halogen_one(job):
@@ -377,6 +386,11 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
                                    "mz_native": df["mz"].values, "scan_lo": df["scan_min"].values.astype(np.int64),
                                    "scan_hi": df["scan_max"].values.astype(np.int64),
                                    "scan_apex": df["scan_apex"].values.astype(np.int64),
+                                   # tables written before these columns existed: taken as clear peaks
+                                   "ripple_ratio": (df["ripple_ratio"].values if "ripple_ratio" in df
+                                                    else np.full(len(df), np.inf)),
+                                   "far_level": df["far_level"].values if "far_level" in df else np.zeros(len(df)),
+                                   "score": df["score"].values if "score" in df else np.ones(len(df)),
                                    "sat": (df["flags"].fillna("").astype(str).str.contains("saturated").values
                                            if "flags" in df else np.zeros(len(df), bool)),
                                    "persistent": (df["flags"].fillna("").astype(str).str.contains("persistent").values
@@ -475,6 +489,7 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
     # scale (the group m/z is on the corrected one, the cached centroids are not)
     n_filled = np.zeros(G, np.int64)
     confirmed = np.zeros((G, N), bool)
+    p_real = np.full(G, np.nan)         # not judged: kept
     if not args.no_gap_fill and N > 0:
         tic = time.perf_counter()
         half = np.maximum(res.rt_tol, 0.5 * (cons["rt_max"] - cons["rt_min"]))
@@ -487,28 +502,56 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
         g_noise[gid[order_h]] = A["noise"].values[order_h]
         n_workers = max(1, min(N, args.cores))
         threads = max(1, args.cores // n_workers)
+        # the rows are looked at by the network, next to the gap filling
+        clear = np.bincount(gid[~A["persistent"].values.astype(bool)], minlength=G) > 0
+        judged = np.flatnonzero(clear & (N >= rownet.MIN_FILES))
+        if not np.isfinite(fwhm_study):
+            judged = judged[:0]
+        looked = rownet.Rows(len(judged))
         jobs = []
         for k, s in enumerate(stems):
             miss = np.flatnonzero(~detected[:, k])
-            if len(miss) == 0:
+            if len(miss) == 0 and len(judged) == 0:
                 continue
             fa = res.files[s]
+            show = None
+            if len(judged):
+                nat = np.interp(cons["rt"][judged], fa.warp.corr, fa.warp.native)
+                show = (cons["mz"][judged] / (1.0 - fa.mz_offset_at(nat) * 1e-6), cons["rt"][judged], res.ppm_tol,
+                        fwhm_study, g_h[judged])
             native = np.interp(fill_rt[miss], fa.warp.corr, fa.warp.native)
             own_mz = cons["mz"][miss] / (1.0 - fa.mz_offset_at(native) * 1e-6)    # on this file's own scale
             jobs.append((s, str(cache_dir), fa.warp.native, fa.warp.corr, own_mz, fill_rt[miss],
-                         half[miss], res.ppm_tol, miss, threads, g_noise[miss], g_h[miss], fwhm_scans.get(s, 0.0)))
-        if n_workers == 1 or len(jobs) <= 1:
-            out = [_fill_one(j) for j in jobs]
-        else:
-            with get_context("spawn").Pool(n_workers) as pool:
-                out = pool.map(_fill_one, jobs, chunksize=1)
+                         half[miss], res.ppm_tol, miss, threads, g_noise[miss], g_h[miss], fwhm_scans.get(s, 0.0), show))
         idx = {s: k for k, s in enumerate(stems)}
-        for s, miss, h, a, c in out:
+
+        def collect(s, miss, h, a, c, seen):
             k = idx[s]
             H[miss, k] = h
             AR[miss, k] = a
             confirmed[miss, k] = c > 0
+            if seen is not None:
+                looked.add(seen[0], detected[judged, k], seen[1])
+        if n_workers == 1 or len(jobs) <= 1:
+            for j in jobs:
+                collect(*_fill_one(j))
+        else:
+            with get_context("spawn").Pool(n_workers) as pool:
+                for r in pool.imap(_fill_one, jobs, chunksize=1):      # taken in as they come: the traces are large
+                    collect(*r)
         n_filled = ((~detected) & (H > 0)).sum(axis=1)
+        if len(judged):
+            first = np.zeros(G, np.int64)
+            first[gid[order_h]] = order_h           # each row's tallest pick
+            first = first[judged]
+            w = rownet.load()
+            p_real[judged] = rownet.real(rownet.network(looked, w), A["ripple_ratio"].values[first],
+                                         A["far_level"].values[first], A["score"].values[first],
+                                         cons["n_detected"][judged], looked.course(), w)
+            write_tsv(pd.DataFrame({"group_id": judged, "mz": cons["mz"][judged], "rt": cons["rt"][judged],
+                                    "n_detected": cons["n_detected"][judged].astype(int), "p_real": p_real[judged]}),
+                      output / "network_rows.tsv", "%.4g", text_formats=MZ_TEXT)
+            del looked
         stage_times["gapfill_s"] = round(time.perf_counter() - tic, 3)
         log(f"gap-filled {int((~detected).sum())} cells in {len(jobs)} files, {int(confirmed.sum())} hold a confirmed peak "
             f"({stage_times['gapfill_s']} s)")
@@ -521,10 +564,13 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
         f"{int((~keep_g).sum())} dropped")
     # fluctuations of ions that are there all along: a group whose picks all carry the flag "persistent" (written with
     # persistent_mark) is dropped, and with --chance-p > 0 also one whose other picks meet no more often than the ion's
-    # scattered picks do by chance. A group that stays keeps all its picks, flagged or not
+    # scattered picks do by chance. Then the groups in whose traces the network sees no peak (rownet.py), and last, among
+    # what is left, the side peaks of very intense ions (copies.py): background rows would raise their chance level. A
+    # group that stays keeps all its picks, flagged or not
     chance = float(getattr(args, "chance_p", 0.0) or 0.0)
     marked = A["persistent"].values.astype(bool)
-    if marked.any() or chance > 0:
+    by_net = rownet.dropped(p_real, cons["n_detected"], N)
+    if len(A):
         n_clear = np.bincount(gid[~marked], minlength=G)
         first, last = np.full(G, np.inf), np.full(G, -np.inf)          # the RT range of each group's unflagged picks
         np.minimum.at(first, gid[~marked], A["rt"].values[~marked])
@@ -534,15 +580,27 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
                 if chance > 0 else (n_clear == 0).astype(float))
         by_mark = keep_g & (n_clear == 0)
         by_chance = keep_g & ~by_mark & (p_ch > chance) & (chance > 0)
-        drop = by_mark | by_chance
-        write_tsv(pd.DataFrame({"group_id": np.arange(G), "mz": cons["mz"], "rt": cons["rt"],
-                                "n_detected": cons["n_detected"].astype(int), "n_unflagged": n_clear,
-                                "p_chance": p_ch, "reason": np.where(by_mark, "persistent", "chance")})[drop],
-                  output / "background_groups.tsv", "%.4g", text_formats=MZ_TEXT)
+        by_net &= keep_g & ~by_mark & ~by_chance
+        copy_of, n_copies, n_copies_chance = copies.copies(cons["mz"], cons["rt"], H,
+                                                           keep_g & ~by_mark & ~by_chance & ~by_net, dt_med)
+        by_copy = copy_of >= 0
+        drop = by_mark | by_chance | by_net | by_copy
+        if marked.any() or chance > 0 or drop.any():
+            write_tsv(pd.DataFrame({"group_id": np.arange(G), "mz": cons["mz"], "rt": cons["rt"],
+                                    "n_detected": cons["n_detected"].astype(int), "n_unflagged": n_clear,
+                                    "p_chance": p_ch, "p_real": p_real,
+                                    "reason": np.select([by_mark, by_chance, by_net], ["persistent", "chance", "network"],
+                                                        "copy"),
+                                    "copy_of": copy_of})[drop],
+                      output / "background_groups.tsv", "%.4g", text_formats=MZ_TEXT)
         keep_g &= ~drop
         stage_times["n_groups_persistent"], stage_times["n_groups_chance"] = int(by_mark.sum()), int(by_chance.sum())
+        stage_times["n_groups_network"], stage_times["n_groups_copy"] = int(by_net.sum()), int(by_copy.sum())
         log(f"background ions: {int(marked.sum())} of {len(A)} picks flagged persistent; {int(by_mark.sum())} groups hold only "
-            f"those, {int(by_chance.sum())} recur no more than by chance (p > {chance:g}): dropped, {int(keep_g.sum())} groups kept")
+            f"those, {int(by_chance.sum())} recur no more than by chance (p > {chance:g}), "
+            f"{int(by_net.sum())} of {int(np.isfinite(p_real).sum())} looked at show no peak, "
+            f"{int(by_copy.sum())} are copies beside a much taller ion ({n_copies} found, {n_copies_chance:g} expected by "
+            f"chance): dropped, {int(keep_g.sum())} groups kept")
     # group-level isotope labels: the members' majority iso_offset (0 = monoisotopic or unknown) and charge
     def _mode(values, n_levels):
         counts = np.bincount(gid * n_levels + np.clip(values, 0, n_levels - 1), minlength=G * n_levels).reshape(G, n_levels)
@@ -597,6 +655,8 @@ def align_and_group(output: Path, cache_dir: Path, args, stage_times: dict | Non
                          "n_filled": n_filled.astype(int), "mz_ppm_spread": cons["mz_ppm_spread"],
                          "rt_sd": cons["rt_sd"], "iso_offset": g_iso.astype(int), "charge": g_z.astype(int),
                          "possible_halogen": hal, "halogen_pattern": hal_best})
+    if np.isfinite(p_real).any():       # the network's probability that the row is a peak; empty: not judged
+        base["peak_probability"] = np.round(p_real, 4)
     if comp is not None:
         for c in ("compound_id", "role", "neutral_mass", "is_base", "n_members"):
             base[c] = comp[c].values

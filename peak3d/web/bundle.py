@@ -27,7 +27,7 @@ from ..io import Cloud, _lower_bound, _upper_bound
 FORMAT = 1
 BASE_COLS = ("group_id", "mz", "rt", "rt_min", "rt_max", "n_detected", "n_confirmed", "n_filled", "mz_ppm_spread",
              "rt_sd", "iso_offset", "charge", "compound_id", "role", "neutral_mass", "is_base", "n_members",
-             "possible_halogen", "halogen_pattern")
+             "possible_halogen", "halogen_pattern", "peak_probability")
 C13 = 1.0033548378          # 13C - 12C
 ISO_MAX_STEP = 3            # possible isotopes: M+1 .. M+3
 # defaults keep a report of a few hundred files under ~15 MB
@@ -819,6 +819,9 @@ def build(output, cache_dir=None, *, eic_budget: int = EIC_BUDGET, eic_files: in
         halogen_names = [""] + [n for n, _ in HYPOTHESES]
         b = table["halogen_pattern"].fillna("").astype(str).to_numpy() if "halogen_pattern" in table else np.full(G, "")
         arrays["g_halhint"] = np.array([halogen_names.index(x) if x in halogen_names else 0 for x in b], np.uint8)
+
+    if "peak_probability" in table:         # the network's answer to: is there a peak? (rownet.py); NaN: not judged
+        arrays["g_prob"] = col("peak_probability", np.float32, np.nan)
 
     # per-file values and how each cell was obtained: 3 detected, 2 gap-filled with a confirmed peak,
     # 1 gap-filled (no confirmed peak), 0 nothing

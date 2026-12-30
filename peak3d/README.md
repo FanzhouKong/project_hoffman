@@ -215,6 +215,25 @@ persistent_mark=false --chance-p 0` gives the 1.4.1 result). A cocoa HILIC study
 features; on the benchmark runs 0.1 to 13 % of the features go and 353 of 49,218 known peaks (0.7 %), nearly all of
 them in the three large PR002464 studies (plasma recall there falls by 0.7 to 2.0 points).
 
+**Is there a peak at all?** (`rownet.py`) In a study of ten or more files a small neural network looks at every row of
+the aligned table, not at single picks. It sees the raw trace of the ion around the row's time in three ways: file by file
+(up to 6 files with a pick and the 10 others where the ion rises most), those files merged at every point in time, and a
+snapshot of all files without a pick, on the scale of the tallest pick: a clean peak in one file that is no taller than
+what the ion does everywhere else is a piece of the background. Its answer is weighed with the prominence of the tallest
+pick over the ion's ripple, the ion's level further out, the quality score, the number of files with a pick, how much of
+the run the ion is there, how often it is high nearby, and whether it is switched on or off at that time. The
+result is the row's `peak_probability` (0 to 1), a column of the aligned table that the viewer shows in the list and on
+the chromatogram; the feature list opens with the rows of 0.90 and above. A row below 0.3 is dropped, one picked in more than a tenth of the files below 0.6
+(`background_groups.tsv`, reason `network`). It learned from rows of the benchmark studies that answer a known compound,
+against bumps of the same ions at times where no row is, and from rows judged by eye. It sees no absolute intensities, m/z or
+retention times. The weights are in `rownet.npz` (training code: `bench/rownet/`).
+
+**Copies** (`copies.py`) On Fourier transform instruments a very intense ion is surrounded by small side peaks that follow
+it in every file. Last of all, a row is dropped when it is 8 to 120 ppm away from an ion at least 50 times taller, at the
+same second (0.5 s, or half a scan if longer), and stays that much smaller in at least 80 % of its tallest files (reason
+`copy`; `copy_of` names the ion's row). The search is repeated with the times moved: a study with fewer than 20 copies, or
+where chance explains more than a tenth of them, keeps them all.
+
 All parameters are estimated per file (scan spacing, peak width, intensity-dependent m/z error
 model, noise floor, intensity-dependent noise law); nothing is tuned per dataset.
 
@@ -239,12 +258,13 @@ Options: `--ppm 5`, `--rt-tol-max 0.25`, `--min-score 0.5`, `--min-presence 2`, 
 
 | file | content |
 |---|---|
-| `aligned_feature_table.tsv` | groups passing the presence rule: group_id, mz, rt (min, consensus axis), rt_min, rt_max, n_detected, n_confirmed, n_filled, mz_ppm_spread, rt_sd, iso_offset (majority isotopologue label of the members, 0 = monoisotopic), charge, compound_id (compound group: adducts, in-source fragments, multimers and isotopes of one compound), role (adduct name, `<adduct> M+k` for isotopes, else the m/z difference to the base ion, `base` for an unexplained base), neutral_mass (NaN unless >= 2 members agree), is_base, n_members, one height column per file stem |
+| `aligned_feature_table.tsv` | groups passing the presence rule: group_id, mz, rt (min, consensus axis), rt_min, rt_max, n_detected, n_confirmed, n_filled, mz_ppm_spread, rt_sd, iso_offset (majority isotopologue label of the members, 0 = monoisotopic), charge, compound_id (compound group: adducts, in-source fragments, multimers and isotopes of one compound), role (adduct name, `<adduct> M+k` for isotopes, else the m/z difference to the base ion, `base` for an unexplained base), neutral_mass (NaN unless >= 2 members agree), is_base, n_members, peak_probability (studies of ten or more files: how sure the network is that the row is a peak, 0 to 1), one height column per file stem |
 | `compounds.tsv` | one row per compound group: compound_id, base_group_id, mz_base, rt, n_members, n_kept, neutral_mass, members, roles, mz_members |
 | `compound_pairs.tsv` | every co-eluting pair tested: gid_a, gid_b, r_shape (EIC Pearson r over the shared files, height-weighted mean; median or pooled with `--compound-shape`), n_files_shape, r_int (log-height Pearson r across present files), n_files_int, relation (known adduct/13C difference), edge, mz_a, mz_b |
 | `presence_mask.tsv` | every group before the presence rule: 2 detected, 1 confirmed peak in the gap-filled chromatogram, 0 absent, per file |
 | `joined_rows.tsv` | side rows joined to the row whose split peak they were pieces of: group_id (the row they went to), mz, rt, rt_side (min), n_detected and n_side (files picked before joining), n_split (files with both pieces), log_odds (two compounds against one; >= 0 for a row joined because all files laid over each other show no peak there) |
-| `background_groups.tsv` | groups dropped as fluctuations of an ion that is always there: group_id, mz, rt, n_detected, n_unflagged, p_chance, reason (persistent, chance) |
+| `background_groups.tsv` | groups dropped as fluctuations of an ion that is always there: group_id, mz, rt, n_detected, n_unflagged, p_chance, p_real (the network's probability), reason (persistent, chance, network, copy), copy_of (group_id of the ion a copy belongs to, else -1) |
+| `network_rows.tsv` | the rows the network looked at, dropped ones included: group_id, mz, rt, n_detected, p_real |
 | `aligned_feature_area.tsv` | same layout with areas |
 | `filled_mask.tsv` | 1 where a value was gap-filled rather than detected |
 | `saturated_mask.tsv` | 1 where the peak detected in that file carries the flag `saturated` (a scan of it lies where the file's m/z error at least doubles through detector saturation, `sat_f` >= 2): height and area are too low |
