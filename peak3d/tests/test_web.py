@@ -464,7 +464,7 @@ def _plain(raw: bytes, stem: str):
     """(a Download menu feature table without the columns saying what each feature is, which stand right before the
     first file column `stem`; those columns as {group id: {column: cell}})"""
     lines = [ln.split("\t") for ln in raw.decode("utf-8").split("\n")]
-    b = lines[0].index(stem)
+    b = [c.rstrip("\r") for c in lines[0]].index(stem)          # the last column of a table with CRLF line ends
     a = lines[0].index("monoisotopic") - 1
     names = lines[0][a:b]
     assert names in (["peak_probability", "monoisotopic"], ["peak_probability", "monoisotopic", *server.MENU_ID_COLS])
@@ -527,7 +527,7 @@ class _Client:
         rq = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
         opener = urllib.request.build_opener(_NoRedirect)
         try:
-            with opener.open(rq, timeout=30) as r:
+            with opener.open(rq, timeout=120) as r:      # a first search compiles for about 30 s
                 return r.status, r.read(), dict(r.headers)
         except urllib.error.HTTPError as e:
             return e.code, e.read(), dict(e.headers)
@@ -1137,9 +1137,11 @@ def test_feature_tables_say_probability_and_monoisotopic(gui):
     (out / "rt_correction").mkdir()
     pd.DataFrame({"file": ["A", "B"], "flag": ["rt_residual_high", ""]}).to_csv(out / "rt_correction" / "summary.tsv", sep="\t", index=False)
     pd.DataFrame({"group_id": base["group_id"], "A": 2, "B": 2}).to_csv(out / "presence_mask.tsv", sep="\t", index=False)
-    raw = menu("aligned_feature_table.tsv", "&skip=rt_residual_high")
-    assert "A" not in raw.decode().split("\n")[0].split("\t")
-    assert {g: tuple(v.values()) for g, v in _plain(raw, "B")[1].items()} == want
+    for name in ("aligned_feature_table.tsv", "aligned_feature_area.tsv"):          # the area table has CRLF line ends
+        raw = menu(name, "&skip=rt_residual_high")
+        assert "A" not in raw.decode().split("\n")[0].split("\t")
+        assert {g: tuple(v.values()) for g, v in _plain(raw, "B")[1].items()} == want
+        assert raw.count(b"\r\n") == (out / name).read_bytes().count(b"\r\n")
     # an annotation: after them
     assert c.json("/api/results/annotate", {"path": str(out), "group_id": 3, "hit": "unknown"})[0] == 200
     what = _plain(menu("aligned_feature_table.tsv"), "A")[1]
