@@ -460,6 +460,18 @@ def _menu_download(path: Path, filled, sat=None):
     return "".join(out).encode("utf-8")
 
 
+def _plain(raw: bytes, stem: str):
+    """(a Download menu feature table without the columns saying what each feature is, which stand right before the
+    first file column `stem`; those columns as {group id: {column: cell}})"""
+    lines = [ln.split("\t") for ln in raw.decode("utf-8").split("\n")]
+    b = lines[0].index(stem)
+    a = lines[0].index("monoisotopic") - 1
+    names = lines[0][a:b]
+    assert names in (["peak_probability", "monoisotopic"], ["peak_probability", "monoisotopic", *server.MENU_ID_COLS])
+    return ("\n".join("\t".join(v[:a] + v[b:]) for v in lines).encode("utf-8"),
+            {v[0]: dict(zip(names, v[a:b])) for v in lines[1:] if len(v) > 1})
+
+
 def test_schema_and_argv():
     sch = {f["dest"]: f for f in server.option_schema()}
     assert {"cores", "min_score", "polarity", "ppm", "no_rt_correction", "no_gap_fill", "quant", "no_report"} <= set(sch)
@@ -599,11 +611,11 @@ def test_server_run_and_results(gui):
     code, raw, hdr = c.req(f"/api/results/file?path={out_q}&name=aligned_feature_table.tsv")
     sat = _filled_from_mask(root / "o", ["S0", "S1"], mask="saturated_mask.tsv")     # the demo holds no saturated peak
     assert sat == {} and (root / "o" / "saturated_mask.tsv").exists()
-    assert code == 200 and raw == _menu_download(root / "o" / "aligned_feature_table.tsv", _filled_from_mask(root / "o", ["S0", "S1"]), sat)
+    assert code == 200 and _plain(raw, "S0")[0] == _menu_download(root / "o" / "aligned_feature_table.tsv", _filled_from_mask(root / "o", ["S0", "S1"]), sat)
     assert "attachment" in hdr["Content-Disposition"] and "o_aligned_feature_table.tsv" in hdr["Content-Disposition"]
     area = root / "o" / "aligned_feature_area.tsv"
     code, raw, _ = c.req(f"/api/results/file?path={out_q}&name=aligned_feature_area.tsv")
-    assert code == 200 and raw == _menu_download(area, _filled_from_mask(root / "o", ["S0", "S1"], area.name), sat)
+    assert code == 200 and _plain(raw, "S0")[0] == _menu_download(area, _filled_from_mask(root / "o", ["S0", "S1"], area.name), sat)
     code, raw, _ = c.req(f"/api/results/file?path={out_q}&name=filled_mask.tsv")
     assert code == 200 and raw == (root / "o" / "filled_mask.tsv").read_bytes()
     assert c.req(f"/api/results/file?path={out_q}&name=../../x")[0] == 404
@@ -754,18 +766,18 @@ def test_menu_feature_tables_list_gap_filled_files(gui):
     assert head[7:9] == ["n_filled", "gap_filled_files"] and head[2] == "rt" and head[-3:] == ["A", "B", "003"]
     assert rows == [("1", "B"), ("2", ""), ("5", "A;003")]
     assert files(areas)[1] == [("1", "B"), ("2", ""), ("5", "003")]
-    assert heights == _menu_download(out / "aligned_feature_table.tsv", dict(rows))
-    assert areas == _menu_download(out / "aligned_feature_area.tsv", dict(files(areas)[1])) and areas.count(b"\r\n") == 4
+    assert _plain(heights, "A")[0] == _menu_download(out / "aligned_feature_table.tsv", dict(rows))
+    assert _plain(areas, "A")[0] == _menu_download(out / "aligned_feature_area.tsv", dict(files(areas)[1])) and areas.count(b"\r\n") == 4
     assert menu("filled_mask.tsv") == (out / "filled_mask.tsv").read_bytes()
     # filled_mask.tsv rewritten: the download follows it
     mask.assign(B=[0, 1, 0, 1]).to_csv(out / "filled_mask.tsv", sep="\t", index=False)
     t = (out / "filled_mask.tsv").stat().st_mtime + 5
     os.utime(out / "filled_mask.tsv", (t, t))
     assert files(menu("aligned_feature_table.tsv"))[1][2] == ("5", "A;B;003")
-    # no filled_mask.tsv (external kernels): the file as written
+    # no filled_mask.tsv (external kernels): the file as written, but for what each feature is
     (out / "filled_mask.tsv").unlink()
-    assert menu("aligned_feature_table.tsv") == (out / "aligned_feature_table.tsv").read_bytes()
-    assert menu("aligned_feature_area.tsv") == (out / "aligned_feature_area.tsv").read_bytes()
+    assert _plain(menu("aligned_feature_table.tsv"), "A")[0] == (out / "aligned_feature_table.tsv").read_bytes()
+    assert _plain(menu("aligned_feature_area.tsv"), "A")[0] == (out / "aligned_feature_area.tsv").read_bytes()
     # the insertion itself: no n_filled -> at the end (as Download table), no final newline, blank line kept
     assert server._insert_filled(b"group_id\tA\r\n1\t5\r\n\r\n2\t0", {"1": "A"}) == \
         b"group_id\tA\tgap_filled_files\r\n1\t5\tA\r\n\r\n2\t0\t"
@@ -1046,11 +1058,11 @@ def test_feature_tables_carry_the_annotation(gui):
         lines = [ln.split("\t") for ln in raw.decode().split("\n")]
         at = lines[0].index("annotation")
         assert lines[0][at:at + 5] == cols and lines[0][at + 5].rstrip("\r") in stems
-        return ({v[0]: v[at:at + 5] for v in lines[1:] if len(v) > 1},
-                "\n".join("\t".join(v[:at] + v[at + 5:]) for v in lines).encode())
+        return {v[0]: v[at:at + 5] for v in lines[1:] if len(v) > 1}, _plain(raw, lines[0][at + 5].rstrip("\r"))[0]
 
     stems = bundle.table_stems(out, path.read_text().split("\n")[0].rstrip("\r").split("\t"))
-    assert stems and menu() == path.read_bytes()                                   # no search, no notes: as written
+    plain, what = _plain(menu(), stems[0])                                         # no search, no notes: no annotation
+    assert plain == path.read_bytes() and list(what["1"]) == ["peak_probability", "monoisotopic"]
     lib = root / "mini.msp"
     lib.write_text(LIBRARY.replace("NAME: Glucose\n", "NAME: Glucose\nSMILES: OCC1OC(O)C(O)C(O)C1O\n", 1))
     assert c.json("/api/results/identify", {"path": str(out), "library": str(lib), "min_score": 0.5})[0] == 200
@@ -1085,6 +1097,59 @@ def test_feature_tables_carry_the_annotation(gui):
         head = raw.decode().split("\n")[0].rstrip("\r").split("\t")
         assert stems[0] not in head and head[head.index("annotation_status") + 1] == stems[1]
         assert cells(raw)[0]["1"][0] == "Glucose"
+
+
+def test_feature_tables_say_probability_and_monoisotopic(gui):
+    """the Download menu's Feature table (heights / areas): peak_probability moved from the middle of the file to right
+    before the file columns, and monoisotopic as the viewer shows it (M+1 no, M+1? maybe, else yes), also with flagged
+    files left out; the annotation follows them"""
+    c, root, _ = gui
+    out = root / "o"
+    out.mkdir()
+    C13 = bundle.C13
+    base = {"group_id": [3, 1, 2, 8], "mz": [200.0, 200.0 + C13, 200.0 + 2 * C13, 350.0], "rt": [2.0, 2.0, 2.001, 5.0],
+            "rt_min": 1.9, "rt_max": 5.1, "n_detected": 2, "n_confirmed": 0, "n_filled": 0, "mz_ppm_spread": 1.0, "rt_sd": 0.01,
+            "iso_offset": [0, 1, 0, 0], "charge": 1,
+            "peak_probability": [0.9876, 0.5, np.nan, 1.0], "compound_id": [0, 0, 1, 2]}
+    # the area of #2 is above its parent's: both tables must judge it on the main one
+    pd.DataFrame({**base, "A": [9e5, 9e4, 9e3, 5e4], "B": [8e5, 8e4, 8e3, 4e4]}).to_csv(out / "aligned_feature_table.tsv", sep="\t", index=False)
+    pd.DataFrame({**base, "A": [9e5, 9e4, 9e6, 5e4], "B": [8e5, 8e4, 8e6, 4e4]}).to_csv(
+        out / "aligned_feature_area.tsv", sep="\t", index=False, lineterminator="\r\n")
+    (out / "params.json").write_text("{}")
+    q = quote(str(out))
+
+    def menu(name, skip=""):
+        code, raw, _ = c.req(f"/api/results/file?path={q}&name={name}{skip}")
+        assert code == 200
+        return raw
+
+    want = {"3": ("0.9876", "yes"), "1": ("0.5", "no"), "2": ("", "maybe"), "8": ("1.0", "yes")}
+    for name in ("aligned_feature_table.tsv", "aligned_feature_area.tsv"):
+        plain, what = _plain(menu(name), "A")
+        assert {g: tuple(v.values()) for g, v in what.items()} == want
+        lines = [ln.split("\t") for ln in (out / name).read_bytes().decode().split("\n")]     # the file, the column out
+        at = lines[0].index("peak_probability")
+        assert plain == "\n".join("\t".join(v[:at] + v[at + 1:]) for v in lines).encode()
+    # as the viewer's bundle
+    h, a = bundle.unpack(bundle.build(out))
+    assert ["no" if i > 0 else "maybe" if k > 0 else "yes" for i, k in zip(a["g_iso"], a["g_isoq"])] == [v[1] for v in want.values()]
+    # a flagged file left out: the same cells
+    (out / "rt_correction").mkdir()
+    pd.DataFrame({"file": ["A", "B"], "flag": ["rt_residual_high", ""]}).to_csv(out / "rt_correction" / "summary.tsv", sep="\t", index=False)
+    pd.DataFrame({"group_id": base["group_id"], "A": 2, "B": 2}).to_csv(out / "presence_mask.tsv", sep="\t", index=False)
+    raw = menu("aligned_feature_table.tsv", "&skip=rt_residual_high")
+    assert "A" not in raw.decode().split("\n")[0].split("\t")
+    assert {g: tuple(v.values()) for g, v in _plain(raw, "B")[1].items()} == want
+    # an annotation: after them
+    assert c.json("/api/results/annotate", {"path": str(out), "group_id": 3, "hit": "unknown"})[0] == 200
+    what = _plain(menu("aligned_feature_table.tsv"), "A")[1]
+    assert list(what["3"]) == ["peak_probability", "monoisotopic", *server.MENU_ID_COLS] and what["3"]["annotation"] == "unknown"
+    # an external kernel that marks no isotopes: not known
+    t = pd.read_csv(out / "aligned_feature_table.tsv", sep="\t").assign(iso_offset=0).drop(columns="peak_probability")
+    t.to_csv(out / "aligned_feature_table.tsv", sep="\t", index=False)
+    (out / "params.json").write_text('{"kernel": "asari"}')
+    what = _plain(menu("aligned_feature_table.tsv"), "A")[1]
+    assert {(v["peak_probability"], v["monoisotopic"]) for v in what.values()} == {("", "")}
 
 
 def test_annotation_columns_same_in_the_report():
@@ -1182,7 +1247,7 @@ def test_download_names_outside_latin1(gui):
     out = _ms2_output(root / "数据 é")
     q = quote(str(out))
     code, raw, hdr = c.req(f"/api/results/file?path={q}&name=aligned_feature_table.tsv")
-    assert code == 200 and raw == (out / "aligned_feature_table.tsv").read_bytes()
+    assert code == 200 and _plain(raw, "A")[0] == (out / "aligned_feature_table.tsv").read_bytes()
     assert hdr["Content-Disposition"].endswith("filename*=UTF-8''" + quote("数据 é_aligned_feature_table.tsv", safe=""))
     code, page, hdr = c.req(f"/api/results/report?path={q}&download=1")
     assert code == 200 and b'id="peak3d-data"' in page

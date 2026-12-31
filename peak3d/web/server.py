@@ -271,6 +271,9 @@ def _seconds(v: str) -> str:
 EXPORT_ID_COLS = ("n_ms2", "n_consensus", "annotation", "annotation_source", "reviewed", "annotation_status",
                   "annotation_score", "spectral_entropy", "annotation_adduct", "annotation_formula",
                   "annotation_inchikey", "annotation_smiles", "best_hit", "best_score", "stars", "comment")
+# the Download menu's feature tables, right before the file columns: the two columns every results folder gets, then the
+# annotation ones
+PROB_COL, MONO_COL = "peak_probability", "monoisotopic"
 MENU_ID_COLS = ("annotation", "annotation_smiles", "similarity", "spectral_entropy", "annotation_status")
 
 
@@ -333,19 +336,31 @@ def _annotation_columns(out: Path) -> dict | None:
             for r in eff.fillna({c: "" for c in text}).itertuples()}
 
 
-def _insert_annotations(raw: bytes, stems, rows: dict) -> bytes:
-    """an aligned table (file text) with the MENU_ID_COLS columns before its first file column (at the end without
-    any): every other byte as it was"""
+def _insert_columns(raw: bytes, stems, mono: dict, ann: dict | None) -> bytes:
+    """an aligned table (file text) with what a feature is right before its first file column (at the end without any):
+    peak_probability, moved there from its place in the file (empty where the run gave none: fewer than ten files, or
+    before 1.6.0), monoisotopic (mono, bundle.monoisotopic) and, with ann (_annotation_columns), the MENU_ID_COLS
+    columns. Every other byte as it was"""
     lines = raw.decode("utf-8").split("\n")
     cols = lines[0].rstrip("\r").split("\t")
     at = min((cols.index(s) for s in stems if s in cols), default=len(cols))
+    prob = cols.index(PROB_COL) if PROB_COL in cols[:at] else None
     empty = [""] * len(MENU_ID_COLS)
     for i, line in enumerate(lines):
         body = line.rstrip("\r")
         if body:
             v = body.split("\t", at)
-            v[at:at] = MENU_ID_COLS if i == 0 else rows.get(int(v[0]), empty)
-            lines[i] = "\t".join(v) + line[len(body):]
+            rest = v[at:]
+            del v[at:]
+            p = "" if prob is None else v.pop(prob)
+            if i == 0:
+                v += [PROB_COL, MONO_COL, *(MENU_ID_COLS if ann is not None else ())]
+            else:
+                g = int(v[0])
+                v += [p, mono.get(g, "")]
+                if ann is not None:
+                    v += ann.get(g, empty)
+            lines[i] = "\t".join(v + rest) + line[len(body):]
     return "\n".join(lines).encode("utf-8")
 
 
@@ -719,13 +734,11 @@ class Handler(BaseHTTPRequestHandler):
                          if name.endswith(".msp") else "text/tab-separated-values; charset=utf-8")
                 # skip: kinds of flagged files the user left out of the aligned tables (subset)
                 drop = subset.to_drop(out, q.get("skip", [""])[0]) if name.startswith("aligned_feature") else []
-                ann = _annotation_columns(out) if name.startswith("aligned_feature") else None
                 if drop:
-                    data = self._table_without(out, name, drop)
-                    if ann is not None:
-                        with open(out / name, encoding="utf-8") as fh:
-                            stems = bundle.table_stems(out, fh.readline().rstrip("\r\n").split("\t"))
-                        data = _insert_annotations(data, stems, ann)
+                    with open(out / name, encoding="utf-8") as fh:
+                        stems = bundle.table_stems(out, fh.readline().rstrip("\r\n").split("\t"))
+                    data = _insert_columns(self._table_without(out, name, drop), stems, bundle.monoisotopic(out),
+                                           _annotation_columns(out))
                     return self._send(200, data, ctype, {"Content-Disposition":
                                       _disposition("attachment", f"{out.name}_{name[:-4]}_without_{len(drop)}_files.tsv")})
                 data = (out / name).read_bytes()
@@ -734,8 +747,9 @@ class Handler(BaseHTTPRequestHandler):
                     filled = self.app.gap_filled(out, out / name, cols)
                     if filled is not None:
                         data = _insert_filled(data, filled, self.app.saturated(out, out / name, cols))
-                    if ann is not None:                       # ... and each feature's annotation in force
-                        data = _insert_annotations(data, bundle.table_stems(out, cols), ann)
+                    # ... and say what each feature is: peak probability, monoisotopic, the annotation in force
+                    data = _insert_columns(data, bundle.table_stems(out, cols), bundle.monoisotopic(out),
+                                           _annotation_columns(out))
                 return self._send(200, data, ctype,
                                   {"Content-Disposition": _disposition("attachment", f"{out.name}_{name}")})
             if url.path == "/api/results/report":

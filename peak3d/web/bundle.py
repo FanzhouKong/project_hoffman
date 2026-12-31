@@ -548,7 +548,7 @@ def _denoise_masks(output: Path, hits: pd.DataFrame, row_of: dict, arrays: dict)
 
 
 _MEMO: dict = {}             # (part, output folder) -> (key, value): ms2_ids parts built from files a search keeps
-MEMO_MAX = 28                # entries (seven parts per folder: five here, two of the server's downloads)
+MEMO_MAX = 32                # entries (eight parts per folder: five here, three of the server's downloads)
 
 
 def _stat(*paths) -> tuple:
@@ -722,6 +722,38 @@ def possible_isotopes(mz, rt, height, iso_offset, charge, ppm: float, rt_win: fl
     return k_out, of_out
 
 
+def _iso_window(params: dict) -> tuple:
+    """(ppm, RT window in minutes) of possible_isotopes for a run with these params.json contents"""
+    return max(float(params.get("options", {}).get("ppm") or 5.0), 5.0), float(params.get("rt_tol_min") or 0.05)
+
+
+def monoisotopic(output) -> dict:
+    """{group id: "yes" / "no" / "maybe"}: "no" a confirmed isotope (iso_offset above 0, the viewer's M+1), "maybe" a
+    possible one (possible_isotopes, the viewer's M+1?), "yes" any other feature. Empty when the table has no isotope
+    labels: no iso_offset column, or an external kernel that marks no isotopes at all"""
+    output = Path(output)
+    path, par = output / "aligned_feature_table.tsv", output / "params.json"
+
+    def make():
+        params = json.loads(par.read_text()) if par.exists() else {}
+        with open(path, encoding="utf-8") as fh:
+            cols = fh.readline().rstrip("\r\n").split("\t")
+        if "iso_offset" not in cols:
+            return {}
+        stems = table_stems(output, cols)
+        need = [c for c in ("group_id", "mz", "rt", "iso_offset", "charge") if c in cols]
+        t = pd.read_csv(path, sep="\t", usecols=need + stems, dtype={s: np.float32 for s in stems})
+        iso = t["iso_offset"].to_numpy(np.int8)
+        if params.get("kernel", "peak3d") != "peak3d" and not (iso > 0).any():
+            return {}
+        top = t[stems].to_numpy(np.float32).max(axis=1) if stems else np.zeros(len(t), np.float32)
+        z = t["charge"].to_numpy(np.int8) if "charge" in t else np.zeros(len(t), np.int8)
+        k, _ = possible_isotopes(t["mz"].to_numpy(np.float64), t["rt"].to_numpy(np.float32), top, iso, z, *_iso_window(params))
+        return dict(zip(t["group_id"].tolist(), np.where(iso > 0, "no", np.where(k > 0, "maybe", "yes")).tolist()))
+
+    return _memo("monoisotopic", output, _stat(path, par), make)
+
+
 def _read(path: Path) -> pd.DataFrame | None:
     """a TSV of the output, file names (stem, file) kept as text: a file named 003.mzML must not become the number 3"""
     return pd.read_csv(path, sep="\t", dtype={"stem": str, "file": str}) if path.exists() else None
@@ -806,9 +838,9 @@ def build(output, cache_dir=None, *, eic_budget: int = EIC_BUDGET, eic_files: in
                        "g_nm": col("neutral_mass", np.float64, np.nan), "g_base": col("is_base", np.uint8), "g_nmem": nmem})
         compounds = {"roles": [""] + names, "n_multi": int(np.unique(arrays["g_cid"][nmem > 1]).size),
                      "n_in_multi": int((nmem > 1).sum())}
-    rt_win = float(params.get("rt_tol_min") or 0.05)
+    iso_ppm, rt_win = _iso_window(params)
     k_iso, of_iso = possible_isotopes(arrays["g_mz"], arrays["g_rt"], arrays["g_max"], arrays["g_iso"], arrays["g_z"],
-                                      max(ppm, 5.0), rt_win)
+                                      iso_ppm, rt_win)
     arrays["g_isoq"] = k_iso
     arrays["g_isoq_of"] = of_iso
     halogen_names = None

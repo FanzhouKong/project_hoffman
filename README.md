@@ -14,7 +14,7 @@ This repository holds two things:
 Mosa is the app for `peak3d`: the same program, with a window and a browser interface.
 
 Download the file for your computer from the current release,
-[Mosa v1.6.1](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.6.1) (all releases:
+[Mosa v1.6.2](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.6.2) (all releases:
 [releases page](https://github.com/FanzhouKong/project_hoffman/releases)). Nothing else to install.
 
 | Computer | File | Start |
@@ -302,7 +302,12 @@ the annotation was found on, as measured, cleaned as for scoring; given for ever
 `annotation_status`: `confirmed` when you confirmed the library's hit or picked another one, `not confirmed` for a
 library result nobody reviewed. All but the entropy are empty for a feature without annotation; one you marked unknown
 reads `unknown`, with no status. **Download table** has the same values among its annotation columns, the similarity
-as `annotation_score`. The tables in the output folder themselves stay unchanged.
+as `annotation_score`. Since 1.6.2 two more columns stand before these, with or without a library search:
+`peak_probability` (moved there from the middle of the table; empty when the run gave none, that is fewer than ten files
+or processed before 1.6.0) and `monoisotopic`: `no` for an isotope whose peak shape confirms it (`M+1` in the Features
+tab), `maybe` for a possible one (`M+1?`: m/z and RT fit, the peak shape did not confirm it), `yes` for every other
+feature. Only 13C steps count, so the 37Cl or 81Br peak of a compound can read `yes`; the column is empty for an external
+kernel that marks no isotopes. The tables in the output folder themselves stay unchanged.
 
 **Download candidates** (Features tab, beside Download table; the report has it too) saves the identity-search
 candidates of the listed features that have MS2 as a JSON array of MassWiki search records, the `data` of each row of a
