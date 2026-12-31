@@ -268,9 +268,85 @@ def _seconds(v: str) -> str:
     return f"{x * 60:.6g}" if x == x else v
 
 
-EXPORT_ID_COLS = ("n_ms2", "n_consensus", "annotation", "annotation_source", "reviewed", "annotation_score",
-                  "annotation_adduct", "annotation_formula", "annotation_inchikey", "best_hit", "best_score", "stars",
-                  "comment")
+EXPORT_ID_COLS = ("n_ms2", "n_consensus", "annotation", "annotation_source", "reviewed", "annotation_status",
+                  "annotation_score", "spectral_entropy", "annotation_adduct", "annotation_formula",
+                  "annotation_inchikey", "annotation_smiles", "best_hit", "best_score", "stars", "comment")
+MENU_ID_COLS = ("annotation", "annotation_smiles", "similarity", "spectral_entropy", "annotation_status")
+
+
+def _one_line(t) -> str:
+    return re.sub(r"[\t\r\n]+", " ", str(t))
+
+
+def _score(v) -> str:
+    return f"{v:.4f}" if v == v else ""
+
+
+def _annotation_status(r) -> str:
+    """"confirmed" when the user chose the compound (confirmed the library's hit or picked another), "not confirmed"
+    for a library result nobody reviewed, "" without a compound (no annotation, or marked unknown)"""
+    if not r.source or (r.source == "user" and r.annotation == "unknown" and not r.spectrum):
+        return ""
+    return "confirmed" if r.source == "user" else "not confirmed"
+
+
+def _entropies(out: Path, eff) -> dict:
+    """{group id: spectral entropy} of the MS2 spectrum each feature's annotation in force (eff, annotations.effective)
+    was found on: its raw copy (ms2.spectral_entropy); without an annotation that of its best hit, else the
+    consensus. As the viewer's entropyOf"""
+    from ..annotations import _search_info, default_copies, default_hits, read_hits
+    from ..library import FRAGMENT_TOL
+    from ..ms2 import RAW, SPECTRA, spectral_entropy
+    tol = float(_search_info(out).get("fragment_tol") or FRAGMENT_TOL)
+    ent = {c: bundle._memo(f"entropy:{c}", out, (tol, bundle._stat(out / SPECTRA[c])),
+                           lambda c=c: spectral_entropy(out, c, tol)) for c in RAW}
+    raw = lambda s: str(s).removesuffix("_denoised")
+    copies = default_copies(out)
+    hits = read_hits(out)
+    best = {}
+    if hits is not None and len(hits):
+        top = default_hits(hits, copies)
+        best = {int(g): raw(s) for g, s in zip(top["group_id"], top["spectrum"])}
+    res = {}
+    for g, s in zip(eff["group_id"], eff["spectrum"]):
+        g = int(g)
+        c = raw(s) if s else best.get(g, raw(copies[0]))
+        v = ent.get(c, {}).get(g)
+        if v is None:                             # a feature without that copy: the other one
+            v = ent["consensus" if c == "single" else "single"].get(g)
+        if v is not None:
+            res[g] = v
+    return res
+
+
+def _annotation_columns(out: Path) -> dict | None:
+    """what the Download menu's feature tables say about each feature's annotation in force: MENU_ID_COLS values per
+    group id; None when the output has neither a library search nor notes by the user"""
+    from ..annotations import USER_FILE, effective
+    if not (out / "identifications.tsv").exists() and not (out / USER_FILE).exists():
+        return None
+    eff = effective(out)
+    ent = _entropies(out, eff)
+    text = ["annotation", "source", "spectrum", "smiles"]
+    return {int(r.group_id): [_one_line(r.annotation), _one_line(r.smiles), _score(r.score),
+                              _score(ent.get(int(r.group_id), float("nan"))), _annotation_status(r)]
+            for r in eff.fillna({c: "" for c in text}).itertuples()}
+
+
+def _insert_annotations(raw: bytes, stems, rows: dict) -> bytes:
+    """an aligned table (file text) with the MENU_ID_COLS columns before its first file column (at the end without
+    any): every other byte as it was"""
+    lines = raw.decode("utf-8").split("\n")
+    cols = lines[0].rstrip("\r").split("\t")
+    at = min((cols.index(s) for s in stems if s in cols), default=len(cols))
+    empty = [""] * len(MENU_ID_COLS)
+    for i, line in enumerate(lines):
+        body = line.rstrip("\r")
+        if body:
+            v = body.split("\t", at)
+            v[at:at] = MENU_ID_COLS if i == 0 else rows.get(int(v[0]), empty)
+            lines[i] = "\t".join(v) + line[len(body):]
+    return "\n".join(lines).encode("utf-8")
 
 
 def _identity_columns(out: Path) -> dict:
@@ -285,16 +361,16 @@ def _identity_columns(out: Path) -> dict:
     m = pd.read_csv(map_path, sep="\t") if has_ms2 else pd.DataFrame(columns=["group_id"])
     n = m["group_id"].value_counts()
     nc = m.loc[m["in_consensus"] == 1, "group_id"].value_counts() if "in_consensus" in m else n * 0
-    score = lambda v: f"{v:.4f}" if v == v else ""
-    one_line = lambda t: re.sub(r"[\t\r\n]+", " ", str(t))
     rows = {}
     eff = effective(out)
+    ent = _entropies(out, eff)
     text = [c for c in eff.columns if c not in ("group_id", "score", "best_score")]
     for r in eff.fillna({c: "" for c in text}).itertuples():
         g = int(r.group_id)
-        rows[g] = [str(int(n.get(g, 0))), str(int(nc.get(g, 0))), r.annotation, r.source, r.reviewed, score(r.score),
-                   r.adduct, r.formula, r.inchikey, r.best_hit, score(r.best_score), r.stars, one_line(r.comment)]
-    return {"header": EXPORT_ID_COLS, "rows": rows, "empty": ["0", "0", "", "", "no"] + [""] * 8}
+        rows[g] = [str(int(n.get(g, 0))), str(int(nc.get(g, 0))), r.annotation, r.source, r.reviewed,
+                   _annotation_status(r), _score(r.score), _score(ent.get(g, float("nan"))), r.adduct, r.formula,
+                   r.inchikey, _one_line(r.smiles), r.best_hit, _score(r.best_score), r.stars, _one_line(r.comment)]
+    return {"header": EXPORT_ID_COLS, "rows": rows, "empty": ["0", "0", "", "", "no"] + [""] * 11}
 
 
 FILLED_COL = "gap_filled_files"     # export column after n_filled: the files whose value was gap-filled, ";"-separated
@@ -643,8 +719,14 @@ class Handler(BaseHTTPRequestHandler):
                          if name.endswith(".msp") else "text/tab-separated-values; charset=utf-8")
                 # skip: kinds of flagged files the user left out of the aligned tables (subset)
                 drop = subset.to_drop(out, q.get("skip", [""])[0]) if name.startswith("aligned_feature") else []
+                ann = _annotation_columns(out) if name.startswith("aligned_feature") else None
                 if drop:
-                    return self._send(200, self._table_without(out, name, drop), ctype, {"Content-Disposition":
+                    data = self._table_without(out, name, drop)
+                    if ann is not None:
+                        with open(out / name, encoding="utf-8") as fh:
+                            stems = bundle.table_stems(out, fh.readline().rstrip("\r\n").split("\t"))
+                        data = _insert_annotations(data, stems, ann)
+                    return self._send(200, data, ctype, {"Content-Disposition":
                                       _disposition("attachment", f"{out.name}_{name[:-4]}_without_{len(drop)}_files.tsv")})
                 data = (out / name).read_bytes()
                 if name.startswith("aligned_feature"):       # the menu's feature tables name the gap-filled files too
@@ -652,6 +734,8 @@ class Handler(BaseHTTPRequestHandler):
                     filled = self.app.gap_filled(out, out / name, cols)
                     if filled is not None:
                         data = _insert_filled(data, filled, self.app.saturated(out, out / name, cols))
+                    if ann is not None:                       # ... and each feature's annotation in force
+                        data = _insert_annotations(data, bundle.table_stems(out, cols), ann)
                 return self._send(200, data, ctype,
                                   {"Content-Disposition": _disposition("attachment", f"{out.name}_{name}")})
             if url.path == "/api/results/report":
@@ -860,7 +944,8 @@ class Handler(BaseHTTPRequestHandler):
         """the rows of an aligned table for the given group ids, in that order, as in the file except retention times
         in seconds (columns renamed rt_s, ...), the files whose value was gap-filled (gap_filled_files, after n_filled,
         when the output has filled_mask.tsv) and those in which the peak is saturated (saturated_files, after it, when
-        the output has saturated_mask.tsv), plus the MS2 count and best library hit when the output has them. "skip":
+        the output has saturated_mask.tsv), plus the MS2 count, the annotation in force (with its SMILES, similarity,
+        spectral entropy and whether the user confirmed it) and best library hit when the output has them. "skip":
         kinds of flagged files left out (subset): their columns go, the counts are over the other files, and a feature
         only the left-out files held is not listed"""
         out = self._output({"path": [body.get("path") or ""]})

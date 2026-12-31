@@ -3,6 +3,7 @@ import gzip
 import json
 import os
 import pickle
+import re
 import shutil
 import subprocess
 import sys
@@ -987,11 +988,11 @@ def test_identity_search_through_the_server(gui):
     rows = [ln.split("\t") for ln in raw.decode().splitlines()]
     head = rows[0]
     assert head[:5] == ["group_id", "mz", "rt_s", "rt_min_s", "rt_max_s"] and "rt_sd_s" in head
-    assert head[-13:] == list(server.EXPORT_ID_COLS)
+    assert head[-16:] == list(server.EXPORT_ID_COLS)
     r1 = dict(zip(head, rows[1]))
     assert rows[1][2] == "120" and r1["n_ms2"] == "3" and r1["annotation"] == "Glucose" and r1["annotation_source"] == "library"
     assert r1["annotation_adduct"] == "[M+H]+" and r1["best_hit"] == "Glucose"
-    assert rows[2][-13:] == ["0", "0", "", "", "no"] + [""] * 8 and r1["reviewed"] == "no"
+    assert rows[2][-16:] == ["0", "0", "", "", "no"] + [""] * 11 and r1["reviewed"] == "no"
     # the user's annotation: unknown, then back to the library result, then a listed hit; kept apart from the search
     assert c.json("/api/results/annotate", {"path": str(out), "group_id": 1, "hit": {"spectrum": "single", "rank": 9}})[0] == 400
     assert c.json("/api/results/annotate", {"path": str(out), "group_id": 1, "hit": {"spectrum": "single", "rank": "x"}})[0] == 400
@@ -1022,6 +1023,75 @@ def test_identity_search_through_the_server(gui):
     assert c.req(f"/api/results/file?path={q}&name=identifications.tsv")[0] == 200
     full = bundle.unpack(bundle.build(out))[0]
     assert full["ids"]["n"] >= 1 and full["kernel"] == "peak3d"
+
+
+def test_feature_tables_carry_the_annotation(gui):
+    """the Download menu's Feature table (heights / areas): before the file columns the annotation in force, its SMILES,
+    similarity, the spectral entropy of its MS2 spectrum and confirmed / not confirmed; everything else as without
+    them, also with flagged files left out; Download table says the same; no such columns before a search"""
+    c, root, _ = gui
+    out = _ms2_output(root / "res")
+    path, area = out / "aligned_feature_table.tsv", out / "aligned_feature_area.tsv"
+    area.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    q, cols = quote(str(out)), list(server.MENU_ID_COLS)
+    assert cols == ["annotation", "annotation_smiles", "similarity", "spectral_entropy", "annotation_status"]
+
+    def menu(p=path, skip=""):
+        code, raw, _ = c.req(f"/api/results/file?path={q}&name={p.name}{skip}")
+        assert code == 200
+        return raw
+
+    def cells(raw):
+        """({group id: the five cells}, the table without them)"""
+        lines = [ln.split("\t") for ln in raw.decode().split("\n")]
+        at = lines[0].index("annotation")
+        assert lines[0][at:at + 5] == cols and lines[0][at + 5].rstrip("\r") in stems
+        return ({v[0]: v[at:at + 5] for v in lines[1:] if len(v) > 1},
+                "\n".join("\t".join(v[:at] + v[at + 5:]) for v in lines).encode())
+
+    stems = bundle.table_stems(out, path.read_text().split("\n")[0].rstrip("\r").split("\t"))
+    assert stems and menu() == path.read_bytes()                                   # no search, no notes: as written
+    lib = root / "mini.msp"
+    lib.write_text(LIBRARY.replace("NAME: Glucose\n", "NAME: Glucose\nSMILES: OCC1OC(O)C(O)C(O)C1O\n", 1))
+    assert c.json("/api/results/identify", {"path": str(out), "library": str(lib), "min_score": 0.5})[0] == 200
+    p = np.array([i for _, i in QUERY]) / sum(i for _, i in QUERY)
+    s = f"{-(p * np.log(p)).sum():.4f}"
+    none = [""] * 5
+    for f in (path, area):
+        got, rest = cells(menu(f))
+        assert rest == f.read_bytes()                                              # heights and areas, CRLF kept
+        assert got == {"1": ["Glucose", "OCC1OC(O)C(O)C(O)C1O", "1.0000", s, "not confirmed"], "2": none}
+
+    def table():
+        head, *rows = [ln.split("\t") for ln in c.req("/api/results/table", {"path": str(out), "ids": [1, 2]})[1].decode().splitlines()]
+        return [[dict(zip(head, r))[k] for k in ("annotation", "annotation_smiles", "annotation_score", "spectral_entropy",
+                                                 "annotation_status")] for r in rows]
+
+    assert table() == list(cells(menu())[0].values())
+    note = lambda hit: c.json("/api/results/annotate", {"path": str(out), "group_id": 1, "hit": hit})[0]
+    assert note({"spectrum": "single_denoised", "rank": 1}) == 200                 # the library's hit confirmed
+    assert cells(menu())[0]["1"][4] == "confirmed" and table()[0][4] == "confirmed"
+    assert note({"spectrum": "single", "rank": 1}) == 200                          # a hit of the user's own choice
+    assert cells(menu())[0]["1"] == ["Glucose", "OCC1OC(O)C(O)C(O)C1O", "1.0000", s, "confirmed"]
+    assert note("unknown") == 200                                                  # no compound: nothing to confirm
+    assert cells(menu())[0]["1"] == ["unknown", "", "", s, ""] and table() == list(cells(menu())[0].values())
+    assert note(None) == 200
+    # flagged files left out: the same columns, before the first file kept
+    (out / "rt_correction").mkdir(exist_ok=True)
+    pd.DataFrame({"file": stems, "flag": ["rt_residual_high"] + [""] * (len(stems) - 1)}).to_csv(
+        out / "rt_correction" / "summary.tsv", sep="\t", index=False)
+    if len(stems) > 1:
+        raw = menu(skip="&skip=rt_residual_high")
+        head = raw.decode().split("\n")[0].rstrip("\r").split("\t")
+        assert stems[0] not in head and head[head.index("annotation_status") + 1] == stems[1]
+        assert cells(raw)[0]["1"][0] == "Glucose"
+
+
+def test_annotation_columns_same_in_the_report():
+    """the report's Download table (viewer.js) has the app's annotation columns, in the same order"""
+    viewer = (ROOT / "peak3d" / "web" / "static" / "viewer.js").read_text(encoding="utf-8")
+    cols = re.search(r"const MS2_COLS = \[(.*?)\];", viewer, re.S).group(1)
+    assert re.findall(r'"(\w+)"', cols) == list(server.EXPORT_ID_COLS)
 
 
 def test_import_notes_api(gui, tmp_path):

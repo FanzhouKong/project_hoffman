@@ -548,7 +548,7 @@ def _denoise_masks(output: Path, hits: pd.DataFrame, row_of: dict, arrays: dict)
 
 
 _MEMO: dict = {}             # (part, output folder) -> (key, value): ms2_ids parts built from files a search keeps
-MEMO_MAX = 20                # entries (five parts per folder)
+MEMO_MAX = 28                # entries (seven parts per folder: five here, two of the server's downloads)
 
 
 def _stat(*paths) -> tuple:

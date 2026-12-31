@@ -511,3 +511,19 @@ def read_representatives(output, which: str = "single") -> dict | None:
             "mz_offset_ppm": np.array([float(d.get("mz_offset_ppm", 0.0)) for d in info], np.float64),
             "file": [d.get("file", "") for d in info], "scan": [d.get("scan", "") for d in info],
             "ion_mode": list(lib.ion_mode), "off": lib.off, "mz": lib.mz, "inten": lib.inten}
+
+
+def spectral_entropy(output, which: str = "consensus", fragment_tol: float = 0.02) -> dict[int, float]:
+    """{group_id: S} of one raw copy of the features' MS2 spectra (read_representatives): the spectral entropy
+    S = -sum p ln p (Li et al. 2021) of the spectrum as measured, cleaned as for scoring (similarity.clean); the
+    same number as "entropy" in the viewer's Download candidates. Features whose cleaned spectrum is empty are
+    left out"""
+    from .similarity import clean_batch
+    q = read_representatives(output, which)
+    if q is None:
+        return {}
+    off, _, p = clean_batch(np.asarray(q["off"], np.int64), np.asarray(q["mz"], np.float64),
+                            np.asarray(q["inten"], np.float64), np.asarray(q["prec_mz"], np.float64), float(fragment_tol))
+    c = np.concatenate([[0.0], np.cumsum(-p * np.log(p))])
+    s = c[off[1:]] - c[off[:-1]]
+    return {int(g): max(float(v), 0.0) for g, v, n in zip(q["group_id"], s, np.diff(off)) if n}

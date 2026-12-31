@@ -315,8 +315,9 @@
   const FILLED_COL = "gap_filled_files";
   const SAT_COL = "saturated_files";
   const HAL_TEXT = ["", "no", "maybe", "yes"];
-  const MS2_COLS = ["n_ms2", "n_consensus", "annotation", "annotation_source", "reviewed", "annotation_score", "annotation_adduct",
-    "annotation_formula", "annotation_inchikey", "best_hit", "best_score", "stars", "comment"];
+  const MS2_COLS = ["n_ms2", "n_consensus", "annotation", "annotation_source", "reviewed", "annotation_status", "annotation_score",
+    "spectral_entropy", "annotation_adduct", "annotation_formula", "annotation_inchikey", "annotation_smiles", "best_hit", "best_score",
+    "stars", "comment"];
   // the RT correction's warnings a file can carry (its flag in rt_correction/summary.tsv): the app lets the user leave
   // such files out of the downloaded tables and the report
   const FILE_WARN = [
@@ -358,8 +359,9 @@
         const x = R.m2 ? R.annotation(g) : null, kc = R.ms2cAt.get(g), dj = R.id ? R.defHit(g) : null, b = dj != null ? R.hit(dj) : null;
         const named = x && !x.unknown;
         row.push(R.nms2[g], kc != null ? R.m2c.a.ms2c_merged[kc] : 0, x ? (x.unknown ? "unknown" : clean(x.name)) : "", x ? x.source : "",
-          R.reviewed(g) ? "yes" : "no", named ? num(x.score, 4) : "", named ? clean(x.adduct) : "", named ? clean(x.formula) : "",
-          named ? clean(x.inchikey) : "", b ? clean(b.name) : "", b ? b.score.toFixed(4) : "", R.stars(g).join(";"), clean(R.comment(g)));
+          R.reviewed(g) ? "yes" : "no", named ? (x.source === "user" ? "confirmed" : "not confirmed") : "", named ? num(x.score, 4) : "",
+          num(entropyOf(R, g, x), 4), named ? clean(x.adduct) : "", named ? clean(x.formula) : "", named ? clean(x.inchikey) : "",
+          named ? clean(x.smiles) : "", b ? clean(b.name) : "", b ? b.score.toFixed(4) : "", R.stars(g).join(";"), clean(R.comment(g)));
       }
       if (a.m_q) for (let f = 0; f < R.N; f++) { const v = R.value(g, f); row.push(v ? String(+v.toPrecision(5)) : "0"); }
       buf.push(row.join("\t"));
@@ -409,6 +411,22 @@
     const sum = pk.reduce((s, p) => s + p[1], 0);
     return pk.map(([m, v]) => [m, v / sum]);
   }
+  // -sum p ln p of a cleaned spectrum (cleanPeaks)
+  const entropyOfPeaks = (pk) => pk.reduce((s, [, v]) => (v > 0 ? s - v * Math.log(v) : s), 0);
+  // the spectral entropy of the MS2 spectrum feature g's annotation x was found on, as measured (without one: its best
+  // hit's, else the consensus); NaN without MS2. As the server's _entropies
+  function entropyOf(R, g, x) {
+    if (!R.m2) return NaN;
+    const dj = R.defHit(g), named = x && !x.unknown && SPEC[x.spectrum] != null;
+    let which = (named ? SPEC[x.spectrum] : dj != null ? R.specCode(dj) : R.defSpecs[0]) % 2 ? "single" : "consensus";
+    const row = (w) => (w === "single" ? R.ms2At : R.ms2cAt).get(g);
+    if (row(which) == null) which = which === "single" ? "consensus" : "single";
+    const k = row(which);
+    if (k == null) return NaN;
+    const sp = R.spectrum(which, k, false), prec = which === "single" ? R.m2.a.ms2_prec[k] : R.m2c.a.ms2c_prec[k];
+    const pk = cleanPeaks(sp.mz, sp.inten, prec, (R.id && R.id.h.fragment_tol) || 0.02);
+    return pk.length ? entropyOfPeaks(pk) : NaN;
+  }
   // JSON writes 1.0 as 1, which Python reads back as an int; the fields MassWiki holds as floats keep their ".0"
   const FLOAT_MARK = "⁣f";
   const fl = (v) => (Number.isInteger(v) ? FLOAT_MARK + v : v);
@@ -434,8 +452,7 @@
       const m = (which === "single" ? R.m2 : R.m2c).a, prec = m[(which === "single" ? "ms2_" : "ms2c_") + "prec"][kk];
       const sp = R.spectrum(which, kk, false);
       const clean = cleanPeaks(sp.mz, sp.inten, prec, tol);
-      let entropy = 0;
-      for (const [, v] of clean) if (v > 0) entropy -= v * Math.log(v);
+      const entropy = entropyOfPeaks(clean);
       const hits = R.hits(g, spec).slice(0, MW_MAX).map((j) => {
         const b = R.hit(j);
         return { db: dbName(b), id: String(b.dbIndex), name: txt(b.name), adduct: txt(b.adduct), rt: "", precursor_mz: isFinite(b.prec) ? String(b.prec) : "",

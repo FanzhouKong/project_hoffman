@@ -14,7 +14,7 @@ This repository holds two things:
 Mosa is the app for `peak3d`: the same program, with a window and a browser interface.
 
 Download the file for your computer from the current release,
-[Mosa v1.6.0](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.6.0) (all releases:
+[Mosa v1.6.1](https://github.com/FanzhouKong/project_hoffman/releases/tag/v1.6.1) (all releases:
 [releases page](https://github.com/FanzhouKong/project_hoffman/releases)). Nothing else to install.
 
 | Computer | File | Start |
@@ -295,7 +295,14 @@ listed). Results of external kernels have no such column. Since 1.2.1 the **Down
 (heights)** and **(areas)** carry the same column after `n_filled`, each from its own values; otherwise they are the
 files as written (all features, retention times in minutes). Since 1.2.9 a `saturated_files` column follows it in
 all of these: the files in which the feature's peak is saturated (from `saturated_mask.tsv`), whose value is too
-low to quantify with. The tables in the output folder themselves stay unchanged.
+low to quantify with. Since 1.6.1, once a library search has run (or you annotated a feature), the **Feature table
+(heights)** and **(areas)** also say what each feature is, in five columns before the sample columns: `annotation`
+(the compound's name), `annotation_smiles`, `similarity` (the search's score), `spectral_entropy` (of the MS2 spectrum
+the annotation was found on, as measured, cleaned as for scoring; given for every feature with MS2) and
+`annotation_status`: `confirmed` when you confirmed the library's hit or picked another one, `not confirmed` for a
+library result nobody reviewed. All but the entropy are empty for a feature without annotation; one you marked unknown
+reads `unknown`, with no status. **Download table** has the same values among its annotation columns, the similarity
+as `annotation_score`. The tables in the output folder themselves stay unchanged.
 
 **Download candidates** (Features tab, beside Download table; the report has it too) saves the identity-search
 candidates of the listed features that have MS2 as a JSON array of MassWiki search records, the `data` of each row of a
